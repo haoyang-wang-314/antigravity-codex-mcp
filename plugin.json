@@ -4,10 +4,10 @@
   "description": "Zero-dependency local OpenAI Codex MCP server and Frosted Graphite MCP App monitor for Google Antigravity, using the official codex app-server --stdio protocol.",
   "version": "1.1.0",
   "author": {
-    "name": "poliucode",
-    "url": "https://github.com/poliucode"
+    "name": "haoyang-wang-314",
+    "url": "https://github.com/haoyang-wang-314"
   },
-  "repository": "https://github.com/poliucode/antigravity-codex-mcp",
+  "repository": "https://github.com/haoyang-wang-314/antigravity-codex-mcp",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "列出当前本机可用的 Codex 模型和默认推理等级",

@@ -13,9 +13,9 @@ dependencies = []
 keywords = ["mcp", "mcp-server", "mcp-apps", "openai-codex", "antigravity", "orchestrator"]
 
 [project.urls]
-Homepage = "https://github.com/poliucode/antigravity-codex-mcp"
-Repository = "https://github.com/poliucode/antigravity-codex-mcp"
-Issues = "https://github.com/poliucode/antigravity-codex-mcp/issues"
+Homepage = "https://github.com/haoyang-wang-314/antigravity-codex-mcp"
+Repository = "https://github.com/haoyang-wang-314/antigravity-codex-mcp"
+Issues = "https://github.com/haoyang-wang-314/antigravity-codex-mcp/issues"
 
 [project.scripts]
 codex-mcp = "codex_mcp.server:main"
