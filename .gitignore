@@ -1,6 +1,9 @@
 # Node dependencies for building UI (prebuilt src/codex_mcp/ui_dist/*.html is tracked)
 ui/node_modules/
 
+# Per-agent isolated runtime caches
+.agents-runtime/
+
 # Python caches, build artifacts & virtualenvs
 __pycache__/
 *.py[cod]

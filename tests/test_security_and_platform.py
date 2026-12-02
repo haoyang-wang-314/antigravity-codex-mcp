@@ -211,6 +211,35 @@ class TestGitAuditPathChunking(unittest.TestCase):
         for c in diff_calls:
             self.assertLess(sum(len(arg) for arg in c), 10000)
 
+    def test_git_audit_ignores_agents_runtime_directory_by_default(self) -> None:
+        def fake_run_git(cwd, args, timeout_sec=10.0, *, input_data=None):
+            if args[0] == "rev-parse":
+                return subprocess.CompletedProcess(args, 0, stdout=f"{cwd}\n", stderr="")
+            if args[0] == "status":
+                entries = (
+                    "?? .agents-runtime/codex/pytest/v/cache/nodeids\0"
+                    "?? .agents-runtime/antigravity/ruff/cache\0"
+                    "?? packages/sub/.agents-runtime/codex/ruff/file\0"
+                    " M src/app.py\0"
+                )
+                return subprocess.CompletedProcess(args, 0, stdout=entries, stderr="")
+            return subprocess.CompletedProcess(args, 0, stdout=" src/app.py | 1 +\n", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app_file = Path(tmp) / "src" / "app.py"
+            app_file.parent.mkdir(parents=True)
+            app_file.write_text("x = 1\n", encoding="utf-8")
+            with mock.patch.object(git_audit_mod, "_run_git", side_effect=fake_run_git):
+                status_map = git_audit_mod.get_git_status_map(tmp)
+                self.assertEqual(set(status_map or {}), {"src/app.py"})
+                delta = git_audit_mod.compute_git_delta(
+                    tmp,
+                    {".agents-runtime/codex/old": ("??", (1, 1, "abc"))},
+                )
+
+        self.assertTrue(delta["is_git_repo"])
+        self.assertEqual(delta["changed_files"], [{"path": "src/app.py", "status": "M"}])
+
 
 class TestTelemetryRedactionAndDataDir(unittest.TestCase):
     def test_secret_redaction_and_data_dir(self) -> None:

@@ -12,8 +12,15 @@ from codex_mcp._platform import popen_kwargs, resolve_system_exe
 
 
 _MAX_HASH_BYTES = 2 * 1024 * 1024
+_IGNORED_RUNTIME_DIRS = frozenset({".agents-runtime"})
 _FileFingerprint = tuple[int, int, str | None]
 _GitStatusMap = dict[str, tuple[str, _FileFingerprint | None]]
+
+
+def _is_ignored_runtime_path(path: str) -> bool:
+    """Return True for per-agent runtime cache directories that should never appear in diffs."""
+    normalized = path.replace("\\", "/")
+    return any(part in _IGNORED_RUNTIME_DIRS for part in normalized.split("/"))
 
 
 def _run_git(
@@ -85,6 +92,8 @@ def get_git_status_map(cwd: str) -> _GitStatusMap | None:
         path = line[3:]
         if "R" in code or "C" in code:
             next(entries, None)
+        if _is_ignored_runtime_path(path):
+            continue
         result[path] = (code, _file_fingerprint(Path(root) / path))
     return result
 
@@ -121,12 +130,16 @@ def compute_git_delta(
 
     changed_files: list[dict[str, str]] = []
     for path, after_status in sorted(after_map.items()):
+        if _is_ignored_runtime_path(path):
+            continue
         after_code, _ = after_status
         previous = before_map.get(path)
         if previous != (after_code if isinstance(previous, str) else after_status):
             changed_files.append({"path": path, "status": after_code.strip() or after_code})
 
     for path in sorted(before_map):
+        if _is_ignored_runtime_path(path):
+            continue
         if path not in after_map:
             changed_files.append({"path": path, "status": "reverted_or_committed"})
 
