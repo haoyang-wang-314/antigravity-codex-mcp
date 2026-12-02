@@ -1,14 +1,14 @@
 /**
- * High-DPI 7-state phase-aware morphing particle orb (36px sidebar / 40px dashboard):
- * - idle:       Quiet slowly-drifting starlight breathing ring
- * - connecting: Compact breathing kernel with expanding sonar radar ripples
- * - thinking:   3D rotating Fibonacci neural sphere with synapse light pulses
- * - coding:     Dual inclined atomic orbital streams (Orbital Helix)
- * - executing:  High-energy kinetic core with faster spin & amber spark nodes
- * - completed:  Elastic burst -> dotted circle ring + animated center checkmark (auto-halts rAF)
- * - failed:     Damped horizontal tremor -> coral dotted ring + animated center cross (auto-halts rAF)
+ * 高 DPI 7 状态感知变形粒子球（侧栏 36px / 仪表盘 40px）：
+ * - idle:       静谧缓慢呼吸的星环
+ * - connecting: 紧凑呼吸核心与向外扩散的雷达波纹
+ * - thinking:   3D 旋转斐波那契神经球体与突触连线脉冲
+ * - coding:     双倾角原子轨道粒子流（Orbital Helix）
+ * - executing:  高能动力学核心与高速旋转火花节点
+ * - completed:  弹性脉冲扩散 -> 虚线圆环 + 中心对勾动画（完成后自动停止 rAF）
+ * - failed:     阻尼水平颤动 -> 珊瑚红虚线环 + 中心叉号动画（完成后自动停止 rAF）
  *
- * Automatically pauses animation frames when document.hidden is true (0% background CPU).
+ * 页面隐藏（document.hidden）时自动暂停动画帧，保持 0% 后台 CPU 占用。
  */
 
 import type { CallStep } from "./shared.js";
@@ -44,6 +44,7 @@ interface ProjectedPoint {
   idx: number;
 }
 
+// 根据任务运行态及最新步骤类型解析粒子球对应的视觉阶段
 export function resolveOrbPhase(
   isRunning: boolean,
   status?: string,
@@ -71,6 +72,7 @@ export function resolveOrbPhase(
   }
 }
 
+// 使用黄金角在球面生成均匀分布的斐波那契采样点及各阶段轨道参数
 function generatePoints(count: number): Point3D[] {
   const points: Point3D[] = [];
   const goldenAngle = Math.PI * (3 - Math.sqrt(5));
@@ -138,6 +140,7 @@ export class ParticleOrb {
     this.schedule();
   }
 
+  // 依据设备像素比（上限 2.5）配置高清画布尺寸
   private setupCanvas(): void {
     const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
     this.canvas.width = Math.round(this.size * dpr);
@@ -147,6 +150,7 @@ export class ParticleOrb {
     this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   }
 
+  // 切换粒子球目标状态并触发过渡插值或终态动画
   public setState(next: OrbState): void {
     if (!this.hasInitialState) {
       this.hasInitialState = true;
@@ -291,6 +295,7 @@ export class ParticleOrb {
     };
   }
 
+  // 结合当前深浅色主题与阶段语义生成粒子/连线 RGB 调色板
   private resolvePalette(): { main: string; acc: string; line: string } {
     const isDark = document.documentElement.dataset.theme === "dark";
     if (this.state === "failed") {

@@ -5,6 +5,7 @@ import { renderLightMarkdown } from "./markdown.js";
 import { ParticleOrb, resolveOrbPhase, type OrbState } from "./particle-orb.js";
 import {
   applyThemeFromContext,
+  callToolOrThrow,
   CODEX_MARK_SVG,
   copyWithFeedback,
   escapeHtml,
@@ -12,8 +13,10 @@ import {
   flashCopyButton,
   formatClockTime,
   formatDuration,
+  formatElapsed,
   formatTokens,
   FROSTED_BASE_CSS,
+  handleCancelTaskClick,
   openFileInAuxPane,
   pulseReloaded,
   renderColorizedDiff,
@@ -39,6 +42,7 @@ import {
   type ThreadListPayload,
 } from "./shared.js";
 
+// 全局 Codex Monitor 仪表盘样式（含 container 查询自适应断点）
 const DASHBOARD_CSS = `
 ${FROSTED_BASE_CSS}
 body { padding: clamp(10px, 2vw, 20px); }
@@ -169,7 +173,8 @@ body { padding: clamp(10px, 2vw, 20px); }
   position: absolute; bottom: calc(100% + 6px); left: 50%;
   transform: translateX(-50%) translateY(4px);
   opacity: 0; pointer-events: none; z-index: 30;
-  padding: 7px 10px; border-radius: 10px; white-space: nowrap;
+  width: max-content; max-width: min(230px, 68cqw); white-space: normal;
+  padding: 7px 10px; border-radius: 10px;
   background: color-mix(in srgb, var(--fg-surface) 94%, transparent);
   backdrop-filter: blur(10px);
   border: 1px solid var(--fg-border-strong);
@@ -178,6 +183,15 @@ body { padding: clamp(10px, 2vw, 20px); }
   transition: opacity 150ms ease, transform 150ms cubic-bezier(.22,1,.36,1);
 }
 .chart-col:hover .chart-tooltip { opacity: 1; transform: translateX(-50%) translateY(0); }
+/* 靠左右边缘的柱条向内锚定提示框，避免 400px 窄屏下产生横向溢出与裁切 */
+.chart-col:nth-child(-n+2) .chart-tooltip { left: 0; transform: translateY(4px); }
+.chart-col:nth-child(-n+2):hover .chart-tooltip { transform: translateY(0); }
+.chart-col:nth-last-child(-n+2) .chart-tooltip { left: auto; right: 0; transform: translateY(4px); }
+.chart-col:nth-last-child(-n+2):hover .chart-tooltip { transform: translateY(0); }
+.btn-danger.is-armed {
+  background: color-mix(in srgb, var(--fg-err) 14%, transparent);
+  border-color: color-mix(in srgb, var(--fg-err) 45%, transparent);
+}
 
 .model-row { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; min-width: 0; }
 .model-row + .model-row { border-top: 1px solid var(--fg-border); padding-top: 10px; }
@@ -256,17 +270,27 @@ let modelsData: ModelListPayload | null = null;
 let threadsData: ThreadListPayload | null = null;
 let systemLoaded = false;
 
+// 局部 DOM 签名缓存与实时时钟句柄，避免高频轮询全量重绘导致闪烁
 const domSig = new Map<string, string>();
 const activeClocks = new Map<string, number>();
+const confirmTimers = new Map<string, number>();
 let orbInstance: ParticleOrb | null = null;
 let activeOrbPhase: OrbState = "idle";
 
+// 初始化 MCP App SDK 实例并注入仪表盘样式表
 const app = new App({ name: "Codex Monitor", version: "1.1.0" }, {});
 const style = document.createElement("style");
 style.textContent = DASHBOARD_CSS;
 document.head.append(style);
 const root = document.getElementById("app") as HTMLDivElement;
 
+// 清理所有挂起的二次确认按钮定时器（切 Tab 或重建骨架时调用）
+function clearConfirmTimers(): void {
+  confirmTimers.forEach((timerId) => window.clearTimeout(timerId));
+  confirmTimers.clear();
+}
+
+// 将耗时更新安全应用到指定容器（仅当签名变更时替换 innerHTML）
 function setHtmlIfChanged(id: string, sig: string, html: string): void {
   if (domSig.get(id) === sig) return;
   const el = document.getElementById(id);
@@ -384,7 +408,9 @@ function renderSkeletonKpis(): string {
   ).join("")}</div>`;
 }
 
+// 渲染仪表盘顶栏、选项卡与容器骨架
 function renderShell(): void {
+  clearConfirmTimers();
   domSig.clear();
   const tabs: [Tab, string, string][] = [
     ["overview", t("tabOverview"), ICONS.overview],
@@ -671,9 +697,9 @@ function renderLive(calls: TelemetryRecord[]): string {
             <span class="pill pill-run"><span class="dot dot-pulse"></span>${escapeHtml(call.tool)}</span>
             ${renderModelBadge(call.model)}${renderEffortPips(call.reasoning_effort)}
           </div>
-          <div class="controls mono tabular call-meta">
+            <div class="controls mono tabular call-meta">
             <span>${escapeHtml(shortCwd(call.cwd))}</span>
-            <span data-clock="${escapeHtml(call.call_id)}">${formatDuration(call.elapsed_ms)}</span>
+            <span data-clock="${escapeHtml(call.call_id)}">${formatElapsed(call.elapsed_ms)}</span>
             ${call.job_id ? `<button type="button" class="btn btn-danger" data-cancel="${escapeHtml(call.job_id)}">${escapeHtml(t("cancel"))}</button>` : ""}
           </div>
         </div>
@@ -685,6 +711,7 @@ function renderLive(calls: TelemetryRecord[]): string {
   </section>`;
 }
 
+// 渲染近 7 天调用量与 Token 趋势柱状图
 function renderChart(days: TelemetryDay[]): string {
   if (!days.length) {
     return `<section class="fg-shell section">
@@ -731,6 +758,7 @@ function renderChart(days: TelemetryDay[]): string {
   </section>`;
 }
 
+// 更新顶部核心粒子球英雄卡片（主活跃任务支持直接中断）
 function updateOrbHero(snap: TelemetrySnapshot): void {
   const { active_calls, stats } = snap;
   const primary = active_calls[0];
@@ -750,6 +778,7 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
   const heroSig = JSON.stringify([
     phase,
     primary?.call_id || lastHistory?.call_id || "none",
+    primary?.job_id || "",
     primary?.steps?.length || 0,
     primary?.steps?.[primary.steps.length - 1]?.label || "",
     stats.total_calls,
@@ -783,7 +812,7 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
   const successRate = totalCalls ? Math.round((100 * successCount) / totalCalls) : 100;
   if (primary) {
     const stepCount = primary.steps?.length || 0;
-    const elapsed = formatDuration(primary.elapsed_ms);
+    const elapsed = formatElapsed(primary.elapsed_ms);
     if (titleEl) {
       titleEl.innerHTML = `<span data-orb-clock="${escapeHtml(primary.call_id)}">${escapeHtml(phaseTitle(phase, elapsed))}</span>`;
     }
@@ -849,7 +878,11 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
   }
 
   if (footEl) {
-    footEl.innerHTML = `<span>${escapeHtml(t("orbCallsFooter", { total: totalCalls, today: toFiniteNumber(stats.today_calls) ?? 0 }))}</span><span>${escapeHtml(t("orbDurationFooter", { avg: formatDuration(stats.avg_duration_ms) }))}</span>`;
+    const avgHtml = `<span>${escapeHtml(t("orbDurationFooter", { avg: formatDuration(stats.avg_duration_ms) }))}</span>`;
+    const rightHtml = primary?.job_id
+      ? `<div class="controls">${avgHtml}<button type="button" class="btn btn-danger" data-cancel="${escapeHtml(primary.job_id)}">${escapeHtml(t("cancel"))}</button></div>`
+      : avgHtml;
+    footEl.innerHTML = `<span>${escapeHtml(t("orbCallsFooter", { total: totalCalls, today: toFiniteNumber(stats.today_calls) ?? 0 }))}</span>${rightHtml}`;
   }
 }
 
@@ -1134,9 +1167,10 @@ function setError(message: string): void {
   if (el) el.textContent = message;
 }
 
-async function fetchTelemetry(): Promise<void> {
+// 拉取遥测快照；主动刷新时透传异常以便反馈失败态，后台轮询时记录错误横幅
+async function fetchTelemetry(throwOnError = false): Promise<void> {
   try {
-    const res = await app.callServerTool({ name: "codex_get_telemetry", arguments: { limit: 120 } });
+    const res = await callToolOrThrow(app, "codex_get_telemetry", { limit: 120 });
     const data = extractStructuredPayload<TelemetrySnapshot>(res);
     if (data) {
       snapshot = data;
@@ -1145,50 +1179,51 @@ async function fetchTelemetry(): Promise<void> {
       renderTimeline();
     }
   } catch (err) {
-    setError(String(err));
+    setError(err instanceof Error ? err.message : String(err));
+    if (throwOnError) throw err;
   }
 }
 
-async function fetchHealth(): Promise<void> {
+// 检测官方协议与二进制健康状态
+async function fetchHealth(throwOnError = false): Promise<void> {
   try {
-    const res = await app.callServerTool({ name: "codex_app_health", arguments: {} });
+    const res = await callToolOrThrow(app, "codex_app_health", {});
     const data = extractStructuredPayload<HealthPayload>(res);
     if (data) {
       healthData = data;
       setHtmlIfChanged("overview-health", JSON.stringify(healthData), renderHealthCard(true));
       setHtmlIfChanged("system-health", JSON.stringify(healthData), renderHealthCard(false));
     }
-  } catch {
-    // Health endpoint is best-effort.
+  } catch (err) {
+    if (throwOnError) throw err;
   }
 }
 
-async function fetchQuota(force = false): Promise<void> {
+// 同步 5h 与每周官方额度窗口
+async function fetchQuota(force = false, throwOnError = false): Promise<void> {
   try {
-    const res = await app.callServerTool({ name: "codex_app_quota", arguments: { force } });
+    const res = await callToolOrThrow(app, "codex_app_quota", { force });
     const data = extractStructuredPayload<QuotaPayload>(res);
     if (data) {
       quotaData = data;
       setHtmlIfChanged("overview-quota", JSON.stringify(quotaData), renderQuotaCard());
     }
-  } catch {
-    // Quota endpoint is best-effort.
+  } catch (err) {
+    if (throwOnError) throw err;
   }
 }
 
-async function fetchSystem(): Promise<void> {
+// 并行加载系统页所需健康检查、本机模型列表与活跃线程
+async function fetchSystem(throwOnError = false): Promise<void> {
   systemLoaded = true;
-  await Promise.all([
-    fetchHealth(),
-    app
-      .callServerTool({ name: "codex_app_models", arguments: {} })
-      .then((res) => { modelsData = extractStructuredPayload<ModelListPayload>(res); })
-      .catch(() => {}),
-    app
-      .callServerTool({ name: "codex_app_threads", arguments: { action: "list" } })
-      .then((res) => { threadsData = extractStructuredPayload<ThreadListPayload>(res); })
-      .catch(() => {}),
-  ]);
+  const modelsReq = callToolOrThrow(app, "codex_app_models", {})
+    .then((res) => { modelsData = extractStructuredPayload<ModelListPayload>(res); })
+    .catch((err) => { if (throwOnError) throw err; });
+  const threadsReq = callToolOrThrow(app, "codex_app_threads", { action: "list" })
+    .then((res) => { threadsData = extractStructuredPayload<ThreadListPayload>(res); })
+    .catch((err) => { if (throwOnError) throw err; });
+
+  await Promise.all([fetchHealth(throwOnError), modelsReq, threadsReq]);
   renderSystem();
 }
 
@@ -1288,6 +1323,49 @@ async function runRefreshAction(
   }
 }
 
+// 沙箱 iframe 无 allow-modals 权限，采用内联二次点击确认替代原生 window.confirm()
+async function handleInlineConfirmAction(
+  button: HTMLButtonElement,
+  confirmKey: string,
+  confirmLabel: string,
+  onConfirmed: () => Promise<void>,
+): Promise<void> {
+  const existingTimer = confirmTimers.get(confirmKey);
+  if (button.dataset.confirmArmed === "1") {
+    if (existingTimer !== undefined) window.clearTimeout(existingTimer);
+    confirmTimers.delete(confirmKey);
+    delete button.dataset.confirmArmed;
+    const prevHtml = button.dataset.idleHtml || button.innerHTML;
+    button.classList.remove("is-armed");
+    button.innerHTML = prevHtml;
+    button.disabled = true;
+    try {
+      await onConfirmed();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast(t("actionFailed", { msg }), true);
+    } finally {
+      if (button.isConnected) button.disabled = false;
+    }
+    return;
+  }
+
+  if (existingTimer !== undefined) window.clearTimeout(existingTimer);
+  button.dataset.idleHtml = button.innerHTML;
+  button.dataset.confirmArmed = "1";
+  button.classList.add("is-armed");
+  button.textContent = confirmLabel;
+  const resetTimer = window.setTimeout(() => {
+    confirmTimers.delete(confirmKey);
+    if (!button.isConnected) return;
+    delete button.dataset.confirmArmed;
+    button.classList.remove("is-armed");
+    if (button.dataset.idleHtml) button.innerHTML = button.dataset.idleHtml;
+  }, 3500);
+  confirmTimers.set(confirmKey, resetTimer);
+}
+
+// 统一委托仪表盘按钮点击事件（Tab 切换、刷新、二次确认、中断任务、文件跳转）
 root.addEventListener("click", async (event) => {
   const button = (event.target as HTMLElement).closest("button");
   if (!button) return;
@@ -1330,62 +1408,68 @@ root.addEventListener("click", async (event) => {
           : ["tab-system"];
     void runRefreshAction("refresh", t("refreshing"), t("refresh"), targets, true, async () => {
       await Promise.all([
-        fetchTelemetry(),
-        fetchQuota(true),
-        activeTab === "system" ? fetchSystem() : Promise.resolve(),
+        fetchTelemetry(true),
+        fetchQuota(true, true),
+        activeTab === "system" ? fetchSystem(true) : Promise.resolve(),
       ]);
     });
     return;
   }
   if (button.id === "refresh-quota") {
     void runRefreshAction("refresh-quota", t("refreshing"), t("quotaRefresh"), ["overview-quota"], false, async () => {
-      await fetchQuota(true);
+      await fetchQuota(true, true);
     });
     return;
   }
   if (button.id === "refresh-health") {
     void runRefreshAction("refresh-health", t("healthChecking"), t("healthRefresh"), ["tab-system"], false, async () => {
-      await fetchHealth();
+      await fetchHealth(true);
     });
     return;
   }
   if (button.id === "clear") {
-    if (!window.confirm(t("clearConfirm"))) return;
-    await app.callServerTool({ name: "codex_clear_telemetry", arguments: {} });
-    showToast(t("clearedToast"));
-    await fetchTelemetry();
+    await handleInlineConfirmAction(button, "clear", t("clearConfirmBtn"), async () => {
+      await callToolOrThrow(app, "codex_clear_telemetry", {});
+      showToast(t("clearedToast"));
+      await fetchTelemetry(false);
+    });
     return;
   }
   if (button.id === "export-json") {
     const json = JSON.stringify(getFilteredHistory(), null, 2);
-    await copyWithFeedback(json, "JSON");
-    flashCopyButton(button);
-    showToast(t("exportedToast"));
+    if (await copyWithFeedback(json, "JSON")) {
+      flashCopyButton(button);
+      showToast(t("exportedToast"));
+    }
     return;
   }
   if (button.id === "reset") {
-    if (!window.confirm(t("resetConfirm"))) return;
-    triggerButtonSpin(button);
-    await app.callServerTool({ name: "codex_app_threads", arguments: { action: "reset" } });
-    showToast(t("resetToast"));
-    await fetchSystem();
+    await handleInlineConfirmAction(button, "reset", t("resetConfirmBtn"), async () => {
+      triggerButtonSpin(button);
+      await callToolOrThrow(app, "codex_app_threads", { action: "reset" });
+      showToast(t("resetToast"));
+      await fetchSystem(false);
+    });
     return;
   }
   if (button.dataset.cancel) {
-    button.disabled = true;
-    button.textContent = t("cancelling");
-    await app.callServerTool({ name: "codex_cancel_task", arguments: { job_id: button.dataset.cancel } });
-    showToast(t("cancelledToast"));
-    await fetchTelemetry();
+    await handleCancelTaskClick(app, button, button.dataset.cancel, () => fetchTelemetry(false));
     return;
   }
   if (button.dataset.closeThread) {
-    await app.callServerTool({
-      name: "codex_app_threads",
-      arguments: { action: "close", thread_id: button.dataset.closeThread },
-    });
-    showToast(t("closedThreadToast"));
-    await fetchSystem();
+    button.disabled = true;
+    try {
+      await callToolOrThrow(app, "codex_app_threads", {
+        action: "close",
+        thread_id: button.dataset.closeThread,
+      });
+      showToast(t("closedThreadToast"));
+      await fetchSystem(false);
+    } catch (err) {
+      if (button.isConnected) button.disabled = false;
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast(t("actionFailed", { msg }), true);
+    }
     return;
   }
   if (button.dataset.copyThread) {
@@ -1410,21 +1494,23 @@ root.addEventListener("click", async (event) => {
 
 onLangChange(() => renderShell());
 
+// 250ms 本地单调时钟刷新（纯整数秒，页面不可见时跳过）
 window.setInterval(() => {
   if (document.hidden) return;
   const now = performance.now();
   document.querySelectorAll<HTMLElement>("[data-clock]").forEach((clock) => {
     const start = activeClocks.get(clock.dataset.clock!);
-    if (start !== undefined) clock.textContent = formatDuration(now - start);
+    if (start !== undefined) clock.textContent = formatElapsed(now - start);
   });
   document.querySelectorAll<HTMLElement>("[data-orb-clock]").forEach((el) => {
     const start = activeClocks.get(el.dataset.orbClock!);
     if (start !== undefined) {
-      el.textContent = phaseTitle(activeOrbPhase, formatDuration(now - start));
+      el.textContent = phaseTitle(activeOrbPhase, formatElapsed(now - start));
     }
   });
 }, 250);
 
+// 3 秒自动轮询刷新，仅在开启自动刷新且页面可见时触发
 window.setInterval(() => {
   if (autoRefresh && !document.hidden) void fetchTelemetry();
 }, 3000);
@@ -1446,6 +1532,8 @@ app.onhostcontextchanged = (ctx) => {
   applyThemeFromContext(ctx);
   orbInstance?.redraw();
 };
+
+// 先挂载骨架与回调监听再建立 MCP App 握手，随后并行预热初始数据
 renderShell();
 
 await app.connect();

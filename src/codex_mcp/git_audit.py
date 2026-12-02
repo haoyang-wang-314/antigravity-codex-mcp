@@ -6,7 +6,7 @@ import hashlib
 import stat
 import subprocess
 from pathlib import Path
-from typing import TypedDict
+from typing import Any, TypedDict
 
 from codex_mcp._platform import popen_kwargs, resolve_system_exe
 
@@ -53,18 +53,23 @@ def _run_git(
     git_exe = resolve_system_exe("git")
     if not git_exe:
         return None
+    # Windows stdio MCP 服务主线程会持续阻塞读取父进程 stdin 管道；
+    # 若不显式传入 stdin=DEVNULL，MSYS2 git.exe 会继承父进程 stdin 句柄并在内核态互锁挂起
+    run_kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": timeout_sec,
+        "check": False,
+        **popen_kwargs(),
+    }
+    if input_data is None:
+        run_kwargs["stdin"] = subprocess.DEVNULL
+    else:
+        run_kwargs["input"] = input_data
     try:
-        return subprocess.run(
-            [git_exe, "-C", cwd, *args],
-            input=input_data,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_sec,
-            check=False,
-            **popen_kwargs(),
-        )
+        return subprocess.run([git_exe, "-C", cwd, *args], **run_kwargs)
     except (OSError, subprocess.SubprocessError):
         return None
 

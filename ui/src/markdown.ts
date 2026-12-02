@@ -1,5 +1,6 @@
 import { escapeHtml } from "./shared.js";
 
+// 对单行文本做 HTML 转义后渲染行内代码与加粗标记，防止 XSS 注入
 function renderInline(raw: string): string {
   let html = escapeHtml(raw);
   html = html.replace(/`([^`]+)`/g, '<code class="md-code">$1</code>');
@@ -7,10 +8,12 @@ function renderInline(raw: string): string {
   return html;
 }
 
+// 轻量级 Markdown 渲染器：支持围栏代码块、标题、列表与段落
 export function renderLightMarkdown(source: string): string {
   const text = (source || "").replace(/\r\n/g, "\n").trim();
   if (!text) return "";
 
+  // 按三反引号交替切分正文段与代码块段
   const blocks = text.split(/```/);
   const parts: string[] = [];
 

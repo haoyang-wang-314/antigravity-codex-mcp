@@ -205,14 +205,26 @@ export function toFiniteNumber(value: unknown): number | null {
   return null;
 }
 
+// 统一将毫秒耗时格式化为无小数的整数文本（<1s 显示整数 ms，>=1s 显示整数 s 或 m s）
 export function formatDuration(ms?: number | null): string {
   const val = toFiniteNumber(ms);
   if (val === null || val < 0) return "—";
   if (val < 1000) return `${Math.round(val)}ms`;
-  const sec = val / 1000;
-  if (sec < 60) return `${sec.toFixed(1)}s`;
-  const m = Math.floor(sec / 60);
-  const s = Math.round(sec % 60);
+  const totalSec = Math.round(val / 1000);
+  if (totalSec < 60) return `${totalSec}s`;
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return `${m}m ${s}s`;
+}
+
+// 实时运行计时器专用：始终以纯整数秒（0s / 43s / 1m 58s）递增显示，避免小数跳动
+export function formatElapsed(ms?: number | null): string {
+  const val = toFiniteNumber(ms);
+  if (val === null || val < 0) return "0s";
+  const totalSec = Math.floor(val / 1000);
+  if (totalSec < 60) return `${totalSec}s`;
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
   return `${m}m ${s}s`;
 }
 
@@ -235,6 +247,7 @@ export function formatClockTime(timestamp: string): string {
   return timestamp.match(/T(\d\d:\d\d:\d\d)/)?.[1] || timestamp;
 }
 
+// 将宿主下发的主题名与 CSS 变量同步到当前文档根节点
 export function applyThemeFromContext(ctx: McpUiHostContext | undefined): void {
   if (!ctx) return;
   if (ctx.theme) {
@@ -253,6 +266,36 @@ export function bindThemeLifecycle(app: App): void {
   app.onhostcontextchanged = (ctx) => applyThemeFromContext(ctx);
 }
 
+// 从 MCP ToolResult 中提取文本错误信息
+export function extractToolError(toolResult: unknown): string {
+  if (!toolResult || typeof toolResult !== "object") return "Tool call failed";
+  const content = (toolResult as { content?: unknown }).content;
+  if (Array.isArray(content)) {
+    const texts = content
+      .filter((item): item is { type: string; text: string } => {
+        return Boolean(item && typeof item === "object" && (item as { type?: unknown }).type === "text" && typeof (item as { text?: unknown }).text === "string");
+      })
+      .map((item) => item.text.trim())
+      .filter(Boolean);
+    if (texts.length) return texts.join(" ");
+  }
+  return "Tool call failed";
+}
+
+// 统一调用服务端 MCP 工具并检查协议级 isError 标志，失败时抛出携带文本的 Error
+export async function callToolOrThrow(
+  app: App,
+  name: string,
+  args: Record<string, unknown> = {},
+): Promise<ReturnType<App["callServerTool"]> extends Promise<infer R> ? R : never> {
+  const res = await app.callServerTool({ name, arguments: args });
+  if (res && typeof res === "object" && "isError" in res && res.isError) {
+    throw new Error(extractToolError(res));
+  }
+  return res;
+}
+
+// 优先提取 structuredContent；若宿主仅返回文本 JSON 则回退解析首个 JSON 对象
 export function extractStructuredPayload<T = Record<string, any>>(toolResult: any): T | null {
   if (!toolResult) return null;
   if (toolResult.structuredContent && typeof toolResult.structuredContent === "object") {
@@ -449,12 +492,15 @@ async function copyText(text: string): Promise<void> {
   }
 }
 
-export async function copyWithFeedback(text: string, label: string): Promise<void> {
+// 复制文本并在沙箱禁用 Clipboard API 时回退到临时 textarea；返回是否成功
+export async function copyWithFeedback(text: string, label: string): Promise<boolean> {
   try {
     await copyText(text);
     showToast(t("copied", { label }));
+    return true;
   } catch {
     showToast(t("clipboardUnavailable", { label, value: text }), true);
+    return false;
   }
 }
 
@@ -535,6 +581,7 @@ function resolveFile(cwd: string, relPath: string): { uri: string; path: string 
 
 const auxPaneResult = unknownResult();
 
+// 在侧栏文件视图中打开工作区文件；仅支持安全规范化后的本地文件路径，全局视图或失败时回退复制路径
 export async function openFileInAuxPane(app: App, cwd: string, relPath: string): Promise<void> {
   let file: ReturnType<typeof resolveFile> = null;
   try {
@@ -547,18 +594,49 @@ export async function openFileInAuxPane(app: App, cwd: string, relPath: string):
       const result = await app.request(request as unknown as Parameters<App["request"]>[0], auxPaneResult, {
         timeout: 2500,
       });
-      if (result && typeof result === "object" && "success" in result && result.success === false) {
+      // Antigravity 在无侧栏的全局视图或非法 URI 下返回 { isError: true }
+      const failed =
+        result &&
+        typeof result === "object" &&
+        (("isError" in result && Boolean((result as { isError?: unknown }).isError)) ||
+          ("success" in result && (result as { success?: unknown }).success === false));
+      if (failed) {
         throw new Error("File view unavailable");
       }
       showToast(t("openedFileView"));
       return;
     }
   } catch {
-    // Hosts without the vendor method fall back to copying the file path.
+    // 不支持扩展方法或全局视图无法打开侧栏时，降级为复制文件路径
   }
   await copyWithFeedback(file?.path || relPath, "Path");
 }
 
+// 共用任务中断按钮逻辑：校验 RPC 结果并在失败时恢复按钮可点击态
+export async function handleCancelTaskClick(
+  app: App,
+  button: HTMLButtonElement,
+  jobId: string,
+  onAfterCancel: () => Promise<void>,
+): Promise<void> {
+  const prevLabel = button.textContent || t("cancel");
+  button.disabled = true;
+  button.textContent = t("cancelling");
+  try {
+    await callToolOrThrow(app, "codex_cancel_task", { job_id: jobId });
+    showToast(t("cancelledToast"));
+    await onAfterCancel();
+  } catch (err) {
+    if (button.isConnected) {
+      button.disabled = false;
+      button.textContent = prevLabel;
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    showToast(t("cancelFailed", { msg }), true);
+  }
+}
+
+// Frosted Graphite 双主题基础设计 Token 与组件原子样式
 export const FROSTED_BASE_CSS = `
 :root {
   --fg-bg: #f5f7fa;

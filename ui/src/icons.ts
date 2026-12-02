@@ -1,7 +1,8 @@
 /**
- * Zero-dependency 1.5px-stroke linear SVG icons (Linear / Raycast aesthetic).
+ * 零外部依赖的 1.5px 描边线性 SVG 图标集（沿用 Linear / Raycast 极简风格）。
  */
 
+// 面板与卡片使用的内联 SVG 图标字典
 export const ICONS = {
   codexMark: `<svg class="brand-logo" viewBox="0 0 24 24" fill="none" aria-hidden="true">
     <rect x="2.5" y="2.5" width="19" height="19" rx="6" fill="currentColor" fill-opacity="0.1" stroke="currentColor" stroke-opacity="0.32" stroke-width="1.35"/>
@@ -88,6 +89,7 @@ export const ICONS = {
   </svg>`,
 } as const;
 
+// 根据 Codex 执行步骤类型映射对应语义图标
 export function stepKindIcon(kind?: string): string {
   switch (kind) {
     case "fileChange":

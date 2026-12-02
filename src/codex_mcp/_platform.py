@@ -90,7 +90,7 @@ def resolve_system_exe(name: str) -> str | None:
                 return os.path.normpath(str(tk_exe))
 
         path_env = os.environ.get("PATH", "")
-        pathext_raw = os.environ.get("PATHEXT", ".EXE;.CMD;.BAT;.COM")
+        pathext_raw = os.environ.get("PATHEXT") or ".EXE;.CMD;.BAT;.COM"
         pathext = [ext.lower() for ext in pathext_raw.split(";") if ext.strip()]
         # 检索 PATH 时优先选择原生可执行文件（.exe/.com），其次才是批处理包装脚本（.cmd/.bat）
         ordered_exts = sorted(
@@ -135,48 +135,69 @@ def resolve_system_exe(name: str) -> str | None:
 
 
 def terminate_process_tree(proc: subprocess.Popen[Any], timeout: float = 5.0) -> None:
-    """优雅关闭子进程标准输入并终止进程；若超时未退出，则升级为强制清理整个进程树。"""
+    """优雅关闭子进程标准输入并强制清理整个进程树，防止 Windows/POSIX 孙进程残留或阻塞管道。"""
     if proc.stdin is not None:
         try:
             proc.stdin.close()
         except OSError:
             pass
 
-    # 若进程已经结束，无需继续清理
-    if proc.poll() is not None:
-        return
-
-    try:
-        proc.terminate()
-        proc.wait(timeout=timeout)
-        return
-    except (OSError, subprocess.SubprocessError):
-        pass
-
-    # 温和终止失败后，按平台执行进程树级强杀
     if sys.platform == "win32":
-        taskkill = resolve_system_exe("taskkill")
-        if taskkill and proc.pid:
+        # Windows 下若父进程先退出，taskkill /T 将无法追踪已孤立的孙进程；
+        # 因此在进程仍存活时优先执行进程树级强杀，一次性清理整棵子进程树
+        if proc.poll() is None and proc.pid:
+            taskkill = resolve_system_exe("taskkill")
+            if taskkill:
+                try:
+                    subprocess.run(
+                        [taskkill, "/PID", str(proc.pid), "/T", "/F"],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        timeout=5,
+                        check=False,
+                        **popen_kwargs(),
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    pass
+
+        if proc.poll() is None:
             try:
-                subprocess.run(
-                    [taskkill, "/PID", str(proc.pid), "/T", "/F"],
-                    capture_output=True,
-                    timeout=5,
-                    check=False,
-                    **popen_kwargs(),
-                )
+                proc.terminate()
+                proc.wait(timeout=timeout)
             except (OSError, subprocess.SubprocessError):
                 pass
-    else:
-        killpg = getattr(os, "killpg", None)
-        sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
-        if killpg is not None and proc.pid:
+        if proc.poll() is None:
             try:
-                killpg(proc.pid, sigkill)
+                proc.kill()
             except OSError:
                 pass
+        try:
+            proc.wait(timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return
 
-    # 最终兜底：再次尝试 kill 并回收进程句柄
+    # POSIX 平台：先向主进程发送 SIGTERM 并等待退出，随后始终通过 killpg 清理同进程组内可能残留的子进程
+    already_exited = proc.poll() is not None
+    if not already_exited:
+        try:
+            proc.terminate()
+            proc.wait(timeout=timeout)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    killpg = getattr(os, "killpg", None)
+    sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+    if killpg is not None and proc.pid:
+        try:
+            killpg(proc.pid, sigkill)
+        except OSError:
+            pass
+
+    if already_exited:
+        return
+
+    # 最终兜底：若进程组强杀后主进程仍未退出，则直接 kill 并回收句柄
     try:
         if proc.poll() is None:
             proc.kill()

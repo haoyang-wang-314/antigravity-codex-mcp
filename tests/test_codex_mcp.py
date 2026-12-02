@@ -1,32 +1,27 @@
-"""Unit tests for CodexMCP discovery, config parsing, telemetry, git delta, and MCP App framing."""
+"""CodexMCP 发现机制、配置解析、遥测统计、Git 增量审计与 MCP App 协议单元测试。"""
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stdout
-from datetime import datetime, timedelta
-from io import StringIO
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
+from datetime import datetime, timedelta
+from io import StringIO
+from pathlib import Path
+from typing import Any
 from unittest import mock
-
-SRC_DIR = Path(__file__).resolve().parents[1] / "src"
-if str(SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(SRC_DIR))
 
 import codex_mcp
 import codex_mcp.client as codex_mcp_client
 import codex_mcp.discovery as codex_mcp_discovery
-import codex_mcp.git_audit as codex_mcp_git_audit
 import codex_mcp.server as codex_mcp_server
-import codex_mcp.telemetry as codex_mcp_telemetry
 
 
 class TestCodexDiscoveryAndConfig(unittest.TestCase):
@@ -95,7 +90,8 @@ class TestCodexDiscoveryAndConfig(unittest.TestCase):
                 mock.patch.object(
                     codex_mcp_discovery,
                     "_is_usable_executable",
-                    side_effect=lambda path: os.path.normpath(path) == os.path.normpath(expected),
+                    # 显式绑定循环变量 expected，避免延迟求值引发 B023 闭包捕获缺陷
+                    side_effect=lambda path, exp=expected: os.path.normpath(path) == os.path.normpath(exp),
                 ),
             ):
                 appx_location_fn = mock.Mock()
@@ -142,6 +138,7 @@ class TestCodexDiscoveryAndConfig(unittest.TestCase):
             self.assertEqual(delta, {"is_git_repo": False, "changed_files": [], "diff_stat": ""})
 
     def test_git_delta_detects_edits_to_already_dirty_files(self) -> None:
+        """验证文件大小与 mtime 不变时仍能通过 SHA-1 指纹识别已脏文件的二次修改。"""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
 
@@ -277,9 +274,10 @@ class TestAppServerClient(unittest.TestCase):
         self.addCleanup(self.client.shutdown)
 
     def test_turn_notifications_update_live_steps_and_keep_final_message(self) -> None:
-        snapshots = []
+        """验证流式事件会更新实时步骤时间线（上限 12 条）并提取最终回复文本。"""
+        snapshots: list[dict[str, Any]] = []
 
-        def request(method, params, *, timeout_sec):
+        def request(method: str, params: dict[str, Any], *, timeout_sec: float) -> dict[str, Any]:
             if method == "thread/start":
                 return {"thread": {"id": "th-1"}}
             self.assertEqual(method, "turn/start")
@@ -294,7 +292,7 @@ class TestAppServerClient(unittest.TestCase):
         telemetry = self.client.telemetry
         record_step = telemetry.record_step
 
-        def on_step(call_id, kind, label):
+        def on_step(call_id: str, kind: str, label: str) -> None:
             record_step(call_id, kind, label)
             snapshots.append(telemetry.get_snapshot()["active_calls"][0])
 
@@ -330,12 +328,13 @@ class TestAppServerClient(unittest.TestCase):
         self.assertEqual(active["progress_note"], "13")
 
     def test_followup_turns_serialize_and_close_and_reset_release_idle_locks(self) -> None:
+        """验证同 thread 并发轮次串行执行，且 close/reset 后正确清理空闲锁。"""
         entered = threading.Event()
         release = threading.Event()
         waiting = threading.Event()
         second_entered = threading.Event()
 
-        def execute(*, prompt, thread_id, **kwargs):
+        def execute(*, prompt: str, thread_id: str | None, **kwargs: Any) -> dict[str, Any]:
             if prompt == "first":
                 entered.set()
                 if not release.wait(5):
@@ -346,7 +345,7 @@ class TestAppServerClient(unittest.TestCase):
 
         start_call = self.client.telemetry.start_call
 
-        def track_call(**kwargs):
+        def track_call(**kwargs: Any) -> str:
             call_id = start_call(**kwargs)
             if kwargs["prompt"] == "second":
                 waiting.set()
@@ -434,6 +433,7 @@ class TestAppServerClient(unittest.TestCase):
         self.assertEqual(report["auth_mode"], "chatgpt_official")
 
     def test_idle_timeout_extends_on_activity_and_reports_thread_id(self) -> None:
+        """验证 Codex 持续吐出事件时自动续期空闲超时，静默卡死则按期报错。"""
         from codex_mcp.client import _resolve_timeout
 
         with mock.patch.dict(os.environ, {"CODEX_DEFAULT_TIMEOUT_SEC": "1200"}):
@@ -444,7 +444,7 @@ class TestAppServerClient(unittest.TestCase):
 
         orig_max = max
 
-        def _request(method: str, params: dict, timeout_sec: float = 30.0) -> dict:
+        def _request(method: str, params: dict[str, Any], timeout_sec: float = 30.0) -> dict[str, Any]:
             if method == "turn/start":
                 tid = params["threadId"]
                 q = self.client._thread_queues[tid]
@@ -523,7 +523,12 @@ class TestAppServerClient(unittest.TestCase):
             "mode": "chatgpt_official",
             "plan_type": "plus",
             "primary": {"used_percent": 10, "remaining_percent": 90, "window_minutes": 300, "resets_at": 1800000000},
-            "secondary": {"used_percent": 40, "remaining_percent": 60, "window_minutes": 10080, "resets_at": 1800500000},
+            "secondary": {
+                "used_percent": 40,
+                "remaining_percent": 60,
+                "window_minutes": 10080,
+                "resets_at": 1800500000,
+            },
             "reset_credits_available": 1,
             "fetched_at": int(time.time()) - 10,
         }
@@ -540,6 +545,38 @@ class TestAppServerClient(unittest.TestCase):
 
         snap = self.client.get_telemetry(limit=5)
         self.assertEqual(snap["quota"]["primary"]["remaining_percent"], 90)
+
+    def test_task_status_freezes_elapsed_ms_and_cancel_skips_finished_interrupt(self) -> None:
+        """验证任务进入终态后冻结 elapsed_ms，且对已结束任务调用 cancel_task 不再下发 turn/interrupt。"""
+        with self.client._state_lock:
+            self.client._jobs["job-done"] = {
+                "job_id": "job-done",
+                "status": "completed",
+                "cancel_requested": False,
+                "cwd": self.tmp,
+                "sandbox": "workspace-write",
+                "model": "test-model",
+                "reasoning_effort": "medium",
+                "thread_id": "th-done",
+                "turn_id": "turn-done",
+                "started_at": 100.0,
+                "finished_at": 102.5,
+                "progress_note": "completed",
+                "steps": [],
+                "result": {"status": "completed"},
+                "error": None,
+            }
+
+        with (
+            mock.patch.object(codex_mcp_client.time, "monotonic", return_value=999.0),
+            mock.patch.object(self.client, "_try_interrupt") as interrupt_mock,
+        ):
+            status_snap = self.client.task_status("job-done")
+            self.assertEqual(status_snap["elapsed_ms"], 2500)
+            cancelled_snap = self.client.cancel_task("job-done")
+            self.assertEqual(cancelled_snap["status"], "completed")
+            self.assertEqual(cancelled_snap["elapsed_ms"], 2500)
+            interrupt_mock.assert_not_called()
 
 
 class TestMcpFramingAndApps(unittest.TestCase):
@@ -601,7 +638,10 @@ class TestMcpFramingAndApps(unittest.TestCase):
         self.assertEqual(by_name["codex_get_telemetry"]["_meta"]["ui"]["visibility"], ["app"])
         self.assertEqual(by_name["codex_clear_telemetry"]["_meta"]["ui"]["visibility"], ["app"])
         self.assertEqual(by_name["codex_app_quota"]["_meta"]["ui"]["visibility"], ["app"])
-        for app_name, public_name in (("codex_app_models", "codex_list_models"), ("codex_app_threads", "codex_manage_threads")):
+        for app_name, public_name in (
+            ("codex_app_models", "codex_list_models"),
+            ("codex_app_threads", "codex_manage_threads"),
+        ):
             self.assertEqual(by_name[app_name]["_meta"]["ui"]["visibility"], ["app"])
             self.assertEqual(by_name[app_name]["inputSchema"], by_name[public_name]["inputSchema"])
 
@@ -611,6 +651,9 @@ class TestMcpFramingAndApps(unittest.TestCase):
         )
         uris = [r["uri"] for r in res_list["resources"]]
         self.assertEqual(uris, [codex_mcp_server.SIDEBAR_URI, codex_mcp_server.DASHBOARD_URI])
+        # 验证侧栏资源描述与 7 态粒子球实现保持一致
+        sidebar_res = next(r for r in res_list["resources"] if r["uri"] == codex_mcp_server.SIDEBAR_URI)
+        self.assertIn("7-state", sidebar_res["description"])
         for res in res_list["resources"]:
             self.assertEqual(
                 res["_meta"]["ui"]["csp"],
@@ -621,7 +664,11 @@ class TestMcpFramingAndApps(unittest.TestCase):
         client = mock.Mock()
         client.list_models.return_value = {"models": [], "configured_default_model": "test-model"}
         client.manage_threads.return_value = {"action": "close", "closed": True}
-        client.run_doctor.return_value = {"ok": True, "protocol": "codex app-server --stdio", "auth_mode": "chatgpt_official"}
+        client.run_doctor.return_value = {
+            "ok": True,
+            "protocol": "codex app-server --stdio",
+            "auth_mode": "chatgpt_official",
+        }
         client.get_rate_limits.return_value = {
             "available": True,
             "primary": {"remaining_percent": 95, "used_percent": 5, "window_minutes": 300},
@@ -660,6 +707,24 @@ class TestMcpFramingAndApps(unittest.TestCase):
         client.run_doctor.assert_called_once_with()
         client.get_rate_limits.assert_called_once_with(force=True)
 
+    def test_app_quota_rejects_non_boolean_force(self) -> None:
+        """验证 codex_app_quota 严格要求 force 为布尔类型，拒绝字符串或整数真值强转。"""
+        client = mock.Mock()
+        for bad_force in ("false", 1):
+            with self.subTest(bad_force=bad_force):
+                res = codex_mcp_server.handle_message(
+                    client,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 11,
+                        "method": "tools/call",
+                        "params": {"name": "codex_app_quota", "arguments": {"force": bad_force}},
+                    },
+                )
+                self.assertTrue(res["isError"])
+                self.assertIn("boolean", res["content"][0]["text"])
+        client.get_rate_limits.assert_not_called()
+
     def test_doctor_cli_prints_json_and_returns_health_status(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             for ok in (True, False):
@@ -688,15 +753,24 @@ class TestMcpFramingAndApps(unittest.TestCase):
 
         call_res = codex_mcp_server.handle_message(
             dummy_client,
-            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "codex_ask", "arguments": {"prompt": "hi"}}},
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "codex_ask", "arguments": {"prompt": "hi"}},
+            },
         )
         self.assertIn("structuredContent", call_res)
         self.assertEqual(call_res["structuredContent"]["model"], "test-model")
         self.assertIn("test-model", call_res["content"][0]["text"].splitlines()[0])
 
         with tempfile.TemporaryDirectory() as tmp:
-            (Path(tmp) / "sidebar.html").write_text("<!doctype html><html><body>sidebar</body></html>", encoding="utf-8")
-            (Path(tmp) / "dashboard.html").write_text("<!doctype html><html><body>dashboard</body></html>", encoding="utf-8")
+            (Path(tmp) / "sidebar.html").write_text(
+                "<!doctype html><html><body>sidebar</body></html>", encoding="utf-8"
+            )
+            (Path(tmp) / "dashboard.html").write_text(
+                "<!doctype html><html><body>dashboard</body></html>", encoding="utf-8"
+            )
             with mock.patch.dict(os.environ, {"CODEX_MCP_UI_DIR": tmp}):
                 for uri in (codex_mcp_server.SIDEBAR_URI, codex_mcp_server.DASHBOARD_URI):
                     read_res = codex_mcp_server.handle_message(

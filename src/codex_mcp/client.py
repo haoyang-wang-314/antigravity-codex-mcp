@@ -130,6 +130,14 @@ def _as_str(value: Any) -> str | None:
     return value if isinstance(value, str) else None
 
 
+def _strip_optional(value: str | None) -> str | None:
+    """去除可选字符串首尾空白；若为空白或 `None` 则统一返回 `None`。"""
+    if value is None:
+        return None
+    cleaned = value.strip()
+    return cleaned or None
+
+
 def _as_int(value: Any, default: int = 0) -> int:
     """安全将动态 JSON 值转换为整数，失败时回退到 `default`。"""
     if value is None or isinstance(value, bool):
@@ -298,8 +306,12 @@ class CodexAppServerClient:
         self._threads: dict[str, dict[str, Any]] = {}
         self._thread_locks: dict[str, threading.Lock] = {}
         self._thread_lock_users: dict[str, int] = {}
+        # 同一工作区仅允许一个 workspace-write 任务并发写入，避免文件竞争与 Git 快照串味
+        self._cwd_write_locks: dict[str, threading.Lock] = {}
+        self._cwd_write_lock_users: dict[str, int] = {}
         self._stderr_tail: deque[str] = deque(maxlen=60)
         self._stderr_thread: threading.Thread | None = None
+        self._reader_thread: threading.Thread | None = None
         self._jobs: dict[str, dict[str, Any]] = {}
         self._user_agent: str | None = None
         self._account: dict[str, Any] = {}
@@ -380,15 +392,21 @@ class CodexAppServerClient:
         try:
             assert proc.stdout is not None
             while True:
-                raw_line = proc.stdout.readline(MAX_RPC_LINE_BYTES + 1)
+                try:
+                    raw_line = proc.stdout.readline(MAX_RPC_LINE_BYTES + 1)
+                except (OSError, ValueError):
+                    break
                 if not raw_line:
                     break
                 if len(raw_line) > MAX_RPC_LINE_BYTES and not raw_line.endswith("\n"):
                     # 丢弃超长异常帧，防止无界内存缓冲导致 OOM
-                    while True:
-                        chunk = proc.stdout.readline(65536)
-                        if not chunk or chunk.endswith("\n"):
-                            break
+                    try:
+                        while True:
+                            chunk = proc.stdout.readline(65536)
+                            if not chunk or chunk.endswith("\n"):
+                                break
+                    except (OSError, ValueError):
+                        break
                     continue
                 if self._proc is not proc:
                     break
@@ -440,6 +458,12 @@ class CodexAppServerClient:
                         queue.put(event)
         finally:
             stderr_thread.join(timeout=0.5)
+            # 由读取线程自身负责在退出后关闭 stdout，避免其他线程关闭 TextIOWrapper 时发生锁死
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except (OSError, ValueError):
+                    pass
             with self._state_lock:
                 if self._proc is proc:
                     self._notify_disconnected_locked()
@@ -514,9 +538,11 @@ class CodexAppServerClient:
             raise self._app_server_error(f"Could not start Codex app-server: {exc}") from exc
         self._proc = proc
         stderr_thread = threading.Thread(target=self._read_stderr, args=(proc, self._stderr_tail), daemon=True)
+        reader_thread = threading.Thread(target=self._reader_loop, args=(proc, stderr_thread), daemon=True)
         self._stderr_thread = stderr_thread
+        self._reader_thread = reader_thread
         stderr_thread.start()
-        threading.Thread(target=self._reader_loop, args=(proc, stderr_thread), daemon=True).start()
+        reader_thread.start()
 
         try:
             init_res = self._request(
@@ -531,9 +557,7 @@ class CodexAppServerClient:
             acct_res = self._request("account/read", {"refreshToken": False}, timeout_sec=15.0)
             account = _as_dict(acct_res.get("account"))
             if not self._allow_api_key() and account.get("type") != "chatgpt":
-                raise RuntimeError(
-                    "Codex app-server did not report an active ChatGPT login. Run `codex login` first."
-                )
+                raise RuntimeError("Codex app-server did not report an active ChatGPT login. Run `codex login` first.")
             self._account = account
         except Exception as exc:
             self._terminate_proc_locked()
@@ -541,26 +565,37 @@ class CodexAppServerClient:
             raise self._app_server_error(message) from exc
 
     def _terminate_proc_locked(self) -> None:
-        """在持有生命周期锁时终止子进程树、唤醒阻塞调用并关闭管道句柄。"""
+        """在持有生命周期锁时终止子进程树、唤醒阻塞调用并安全回收管道句柄。"""
         with self._state_lock:
             proc = self._proc
             self._proc = None
+            reader_thread = self._reader_thread
+            self._reader_thread = None
+            stderr_thread = self._stderr_thread
+            self._stderr_thread = None
         if proc is None:
             return
         try:
             terminate_process_tree(proc, timeout=5.0)
         finally:
-            if self._stderr_thread is not None:
-                self._stderr_thread.join(timeout=0.5)
-                self._stderr_thread = None
+            if reader_thread is not None:
+                reader_thread.join(timeout=1.0)
+            if stderr_thread is not None:
+                stderr_thread.join(timeout=0.5)
             with self._state_lock:
                 self._notify_disconnected_locked()
-            for stream in (proc.stdin, proc.stdout):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except (OSError, ValueError):
+                    pass
+            # 仅当读取线程已彻底退出时才补充关闭 stdout；
+            # 若读取线程仍阻塞在 TextIOWrapper.readline() 内部，跨线程 close() 会死锁 _lifecycle_lock
+            if proc.stdout is not None and (reader_thread is None or not reader_thread.is_alive()):
+                try:
+                    proc.stdout.close()
+                except (OSError, ValueError):
+                    pass
 
     def shutdown(self) -> None:
         """关闭 `codex app-server` 子进程、清空会话缓存并回收临时只读问答目录。"""
@@ -605,9 +640,7 @@ class CodexAppServerClient:
                         or model_id
                     ),
                     "description": (
-                        _as_str(entry.get("description"))
-                        or (cache_meta["description"] if cache_meta else None)
-                        or ""
+                        _as_str(entry.get("description")) or (cache_meta["description"] if cache_meta else None) or ""
                     ),
                     "default_reasoning_effort": (
                         _as_str(entry.get("defaultReasoningEffort"))
@@ -682,6 +715,28 @@ class CodexAppServerClient:
         if errors:
             report["errors"] = errors
         return report
+
+    @contextmanager
+    def _cwd_write_lock(self, cwd: str | None) -> Generator[None, None, None]:
+        """按规范化工作区路径对 `workspace-write` 任务加串行锁（锁序恒在 `_thread_turn_lock` 之前）。"""
+        if not cwd:
+            yield
+            return
+        key = _norm_path_for_cmp(cwd)
+        with self._state_lock:
+            lock = self._cwd_write_locks.get(key)
+            if lock is None:
+                lock = self._cwd_write_locks[key] = threading.Lock()
+            self._cwd_write_lock_users[key] = self._cwd_write_lock_users.get(key, 0) + 1
+        try:
+            with lock:
+                yield
+        finally:
+            with self._state_lock:
+                self._cwd_write_lock_users[key] -= 1
+                if not self._cwd_write_lock_users[key]:
+                    del self._cwd_write_lock_users[key]
+                    self._cwd_write_locks.pop(key, None)
 
     @contextmanager
     def _thread_turn_lock(self, thread_id: str | None) -> Generator[None, None, None]:
@@ -761,9 +816,7 @@ class CodexAppServerClient:
             try:
                 resumed = self._request("thread/resume", {"threadId": thread_id}, timeout_sec=15.0)
             except RuntimeError as exc:
-                raise RuntimeError(
-                    f"Thread '{thread_id}' is not active or could not be resumed: {exc}"
-                ) from exc
+                raise RuntimeError(f"Thread '{thread_id}' is not active or could not be resumed: {exc}") from exc
 
             raw_sb = resumed.get("sandbox")
             resumed_sandbox = _normalize_sandbox(_as_dict(raw_sb).get("type") if isinstance(raw_sb, dict) else raw_sb)
@@ -1070,16 +1123,21 @@ class CodexAppServerClient:
     ) -> dict[str, Any]:
         """在严格 `read-only` 沙箱中同步向 Codex 提问，并记录遥测数据。"""
         effective_timeout = _resolve_timeout(timeout_sec, 600.0)
-        target_cwd = _normalize_and_validate_cwd(cwd) if cwd else self._get_ask_cwd()
+        clean_cwd = _strip_optional(cwd)
+        clean_model = _strip_optional(model)
+        clean_effort = _strip_optional(reasoning_effort)
+        clean_thread_id = _strip_optional(thread_id)
+        # 仅当显式传入非空白 cwd 时才校验工作区范围；否则隔离到空只读临时目录
+        target_cwd = _normalize_and_validate_cwd(clean_cwd) if clean_cwd else self._get_ask_cwd()
         defaults = read_codex_defaults()
         call_id = self.telemetry.start_call(
             tool="codex_ask",
-            model=model or defaults["default_model"],
-            reasoning_effort=reasoning_effort or defaults["default_reasoning_effort"],
+            model=clean_model or defaults["default_model"],
+            reasoning_effort=clean_effort or defaults["default_reasoning_effort"],
             sandbox="read-only",
             cwd=target_cwd,
             prompt=prompt,
-            thread_id=thread_id,
+            thread_id=clean_thread_id,
         )
         t0 = time.monotonic()
 
@@ -1094,14 +1152,14 @@ class CodexAppServerClient:
             self.telemetry.update_call(call_id, thread_id=tid, model=m, reasoning_effort=e, progress_note=note)
 
         try:
-            with self._thread_turn_lock(thread_id):
+            with self._thread_turn_lock(clean_thread_id):
                 res = self._execute_turn(
                     prompt=prompt,
                     cwd=target_cwd,
                     sandbox="read-only",
-                    model=model,
-                    reasoning_effort=reasoning_effort,
-                    thread_id=thread_id,
+                    model=clean_model,
+                    reasoning_effort=clean_effort,
+                    thread_id=clean_thread_id,
                     timeout_sec=effective_timeout,
                     progress_cb=_on_progress,
                     milestone_cb=lambda kind, label: self.telemetry.record_step(call_id, kind, label),
@@ -1151,16 +1209,19 @@ class CodexAppServerClient:
             raise ValueError("sandbox must be 'read-only' or 'workspace-write'.")
         normalized_cwd = _normalize_and_validate_cwd(cwd)
         effective_timeout = _resolve_timeout(timeout_sec, 900.0)
+        clean_model = _strip_optional(model)
+        clean_effort = _strip_optional(reasoning_effort)
+        clean_thread_id = _strip_optional(thread_id)
 
         defaults = read_codex_defaults()
         call_id = self.telemetry.start_call(
             tool=_telemetry_tool,
-            model=model or defaults["default_model"],
-            reasoning_effort=reasoning_effort or defaults["default_reasoning_effort"],
+            model=clean_model or defaults["default_model"],
+            reasoning_effort=clean_effort or defaults["default_reasoning_effort"],
             sandbox=sandbox,
             cwd=normalized_cwd,
             prompt=prompt,
-            thread_id=thread_id,
+            thread_id=clean_thread_id,
             job_id=_job_id,
         )
         t0 = time.monotonic()
@@ -1183,15 +1244,19 @@ class CodexAppServerClient:
                 milestone_cb(kind, label)
 
         try:
-            with self._thread_turn_lock(thread_id):
+            # 对同一工作区的 workspace-write 任务严格串行化，防止多任务并发改写并污染 Git 差异审计
+            write_lock_cwd = normalized_cwd if sandbox == "workspace-write" else None
+            with self._cwd_write_lock(write_lock_cwd), self._thread_turn_lock(clean_thread_id):
+                if _cancel_check and _cancel_check():
+                    raise RuntimeError("Task was cancelled before starting.")
                 before_map = get_git_status_map(normalized_cwd)
                 result = self._execute_turn(
                     prompt=prompt,
                     cwd=normalized_cwd,
                     sandbox=sandbox,
-                    model=model,
-                    reasoning_effort=reasoning_effort,
-                    thread_id=thread_id,
+                    model=clean_model,
+                    reasoning_effort=clean_effort,
+                    thread_id=clean_thread_id,
                     timeout_sec=effective_timeout,
                     progress_cb=_combined_progress,
                     milestone_cb=_combined_milestone,
@@ -1258,10 +1323,13 @@ class CodexAppServerClient:
             raise ValueError("sandbox must be 'read-only' or 'workspace-write'.")
         normalized_cwd = _normalize_and_validate_cwd(cwd)
         effective_timeout = _resolve_timeout(timeout_sec, 1800.0)
+        clean_model = _strip_optional(model)
+        clean_effort = _strip_optional(reasoning_effort)
+        clean_thread_id = _strip_optional(thread_id)
 
         defaults = read_codex_defaults()
-        expected_model = model or defaults["default_model"]
-        expected_effort = reasoning_effort or defaults["default_reasoning_effort"]
+        expected_model = clean_model or defaults["default_model"]
+        expected_effort = clean_effort or defaults["default_reasoning_effort"]
         job_id = uuid.uuid4().hex[:10]
 
         steps: list[dict[str, str]] = []
@@ -1273,9 +1341,10 @@ class CodexAppServerClient:
             "sandbox": sandbox,
             "model": expected_model,
             "reasoning_effort": expected_effort,
-            "thread_id": thread_id,
+            "thread_id": clean_thread_id,
             "turn_id": None,
             "started_at": time.monotonic(),
+            "finished_at": None,
             "progress_note": "starting",
             "steps": steps,
             "result": None,
@@ -1329,10 +1398,10 @@ class CodexAppServerClient:
                 res = self.run_task(
                     prompt=prompt,
                     cwd=normalized_cwd,
-                    model=model,
-                    reasoning_effort=reasoning_effort,
+                    model=clean_model,
+                    reasoning_effort=clean_effort,
                     sandbox=sandbox,
-                    thread_id=thread_id,
+                    thread_id=clean_thread_id,
                     timeout_sec=effective_timeout,
                     progress_cb=_on_progress,
                     milestone_cb=_on_milestone,
@@ -1344,6 +1413,7 @@ class CodexAppServerClient:
                     j = self._jobs.get(job_id)
                     if j and j["status"] != "cancelled" and not j.get("cancel_requested"):
                         j["status"] = "completed"
+                        j["finished_at"] = time.monotonic()
                         j["model"] = res.get("model")
                         j["reasoning_effort"] = res.get("reasoning_effort")
                         j["thread_id"] = res.get("thread_id")
@@ -1354,6 +1424,7 @@ class CodexAppServerClient:
                     j = self._jobs.get(job_id)
                     if j and j["status"] != "cancelled" and not j.get("cancel_requested"):
                         j["status"] = "failed"
+                        j["finished_at"] = time.monotonic()
                         j["error"] = str(exc)
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -1363,7 +1434,7 @@ class CodexAppServerClient:
             "model": expected_model,
             "reasoning_effort": expected_effort,
             "sandbox": sandbox,
-            "thread_id": thread_id,
+            "thread_id": clean_thread_id,
             "cwd": normalized_cwd,
             "progress_note": "starting",
             "steps": [],
@@ -1380,8 +1451,11 @@ class CodexAppServerClient:
                 dict(cast(dict[str, Any], step)) for step in _as_list(job.get("steps")) if isinstance(step, dict)
             ]
         snapshot.pop("cancel_requested", None)
-        started_at = _as_float(snapshot.pop("started_at", None), time.monotonic())
-        snapshot["elapsed_ms"] = int((time.monotonic() - started_at) * 1000)
+        finished_raw = snapshot.pop("finished_at", None)
+        end_time = float(finished_raw) if isinstance(finished_raw, (int, float)) else time.monotonic()
+        started_at = _as_float(snapshot.pop("started_at", None), end_time)
+        # 任务进入终态后冻结 elapsed_ms，避免轮询已结束任务时耗时持续增长
+        snapshot["elapsed_ms"] = max(0, int((end_time - started_at) * 1000))
         return snapshot
 
     def cancel_task(self, job_id: str) -> dict[str, Any]:
@@ -1392,11 +1466,14 @@ class CodexAppServerClient:
                 raise ValueError(f"Unknown job_id: {job_id}")
             tid = _as_str(job.get("thread_id"))
             turn_id = _as_str(job.get("turn_id"))
-            if job["status"] == "running":
+            was_running = job["status"] == "running"
+            if was_running:
                 job["status"] = "cancelled"
                 job["cancel_requested"] = True
                 job["progress_note"] = "cancelled"
-        if tid and turn_id:
+                job["finished_at"] = time.monotonic()
+        # 仅当任务在本次调用前仍处于 running 状态时才下发 turn/interrupt，避免误中断已结束任务
+        if was_running and tid and turn_id:
             self._try_interrupt(tid, turn_id)
         return self.task_status(job_id)
 
@@ -1557,18 +1634,16 @@ class CodexAppServerClient:
         if self._allow_api_key():
             return self.get_cached_rate_limits() or {}
 
+        should_refresh = False
         with self._state_lock:
             cached = self._quota_cache
-            refreshing = self._quota_refreshing
+            if not force and cached is not None and (now - cached[0]) >= 60.0 and not self._quota_refreshing:
+                # 在同一把锁内原子检查并置位单飞标记，避免并发请求同时触发多次后台刷新
+                self._quota_refreshing = True
+                should_refresh = True
 
         if not force and cached is not None:
-            age = now - cached[0]
-            if age < 60.0:
-                return dict(cached[1])
-            # 缓存已过期但非强制刷新：立即返回旧值并在后台单飞刷新
-            if not refreshing:
-                with self._state_lock:
-                    self._quota_refreshing = True
+            if should_refresh:
 
                 def _bg_refresh() -> None:
                     try:
@@ -1577,7 +1652,11 @@ class CodexAppServerClient:
                         with self._state_lock:
                             self._quota_refreshing = False
 
-                threading.Thread(target=_bg_refresh, daemon=True).start()
+                try:
+                    threading.Thread(target=_bg_refresh, daemon=True).start()
+                except Exception:
+                    with self._state_lock:
+                        self._quota_refreshing = False
             return dict(cached[1])
 
         return self._fetch_rate_limits_live()

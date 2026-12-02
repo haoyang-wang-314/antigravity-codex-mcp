@@ -1,22 +1,18 @@
-"""Security hardening and cross-platform unit tests for codex_mcp v1.1.0."""
+"""codex_mcp v1.1.0 安全加固、跨平台兼容与并发稳定性回归测试。"""
 
 from __future__ import annotations
 
-from io import BytesIO
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import threading
-import time
 import unittest
+from io import BytesIO
+from pathlib import Path
+from typing import Any
 from unittest import mock
-
-SRC_DIR = Path(__file__).resolve().parents[1] / "src"
-if str(SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(SRC_DIR))
 
 import codex_mcp
 import codex_mcp._platform as _platform
@@ -72,11 +68,13 @@ class TestCrossPlatformHelpers(unittest.TestCase):
                     self.assertTrue(ps.lower().endswith(r"\system32\windowspowershell\v1.0\powershell.exe"))
 
     def test_terminate_process_tree_closes_stdin_and_escalates(self) -> None:
+        """验证进程树清理：POSIX 始终执行 killpg，Windows 在父进程存活时优先调用 taskkill /T /F。"""
         proc = mock.Mock()
         proc.stdin = mock.Mock()
         proc.pid = 42424
         proc.poll.return_value = None
-        proc.wait.side_effect = [subprocess.TimeoutExpired("cmd", 5.0), None]
+        # 即使主进程在 terminate 后立刻退出，仍必须执行 killpg 以清理孙进程
+        proc.wait.return_value = None
 
         with (
             mock.patch.object(_platform.sys, "platform", "linux"),
@@ -87,6 +85,25 @@ class TestCrossPlatformHelpers(unittest.TestCase):
         proc.stdin.close.assert_called_once()
         proc.terminate.assert_called_once()
         killpg_mock.assert_called_once()
+
+        # Windows：在 proc 仍存活时优先整树强杀（且必须传递 stdin=DEVNULL）
+        win_proc = mock.Mock()
+        win_proc.stdin = mock.Mock()
+        win_proc.pid = 51515
+        win_proc.poll.side_effect = [None, 0, 0]
+        with (
+            mock.patch.object(_platform.sys, "platform", "win32"),
+            mock.patch.object(_platform, "resolve_system_exe", return_value=r"C:\Windows\System32\taskkill.exe"),
+            mock.patch.object(_platform.subprocess, "run") as run_mock,
+        ):
+            _platform.terminate_process_tree(win_proc, timeout=0.1)
+
+        win_proc.stdin.close.assert_called_once()
+        run_mock.assert_called_once()
+        tk_args, tk_kwargs = run_mock.call_args
+        self.assertEqual(tk_args[0], [r"C:\Windows\System32\taskkill.exe", "/PID", "51515", "/T", "/F"])
+        self.assertEqual(tk_kwargs.get("stdin"), subprocess.DEVNULL)
+        win_proc.terminate.assert_not_called()
 
 
 class TestDiscoveryHardening(unittest.TestCase):
@@ -130,6 +147,7 @@ class TestDiscoveryHardening(unittest.TestCase):
                 self.assertIsNone(discovery_mod._extract_windowsapps_root_from_config(cfg))
 
     def test_windows_rejects_ps1_and_resolves_cmd_shim(self) -> None:
+        """验证 Windows 拒绝 .ps1 脚本并将 npm .cmd 包装脚本解包为原生进程入口。"""
         with tempfile.TemporaryDirectory() as tmp:
             npm_dir = Path(tmp) / "npm"
             pkg_bin = npm_dir / "node_modules" / "@openai" / "codex" / "bin"
@@ -141,7 +159,10 @@ class TestDiscoveryHardening(unittest.TestCase):
             ps1.write_text("# ps1", encoding="utf-8")
             js_entry.write_text("// js", encoding="utf-8")
             node_exe.write_text("", encoding="utf-8")
-            cmd.write_text(r'@ECHO off' + "\n" + r'"%dp0%\node.exe" "%dp0%\node_modules\@openai\codex\bin\codex.js" %*' + "\n", encoding="utf-8")
+            cmd.write_text(
+                '@ECHO off\n"%dp0%\\node.exe" "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*\n',
+                encoding="utf-8",
+            )
 
             with mock.patch.object(discovery_mod.sys, "platform", "win32"):
                 self.assertFalse(discovery_mod._is_usable_executable(str(ps1)))
@@ -150,13 +171,38 @@ class TestDiscoveryHardening(unittest.TestCase):
                     discovery_mod.resolve_launch_command(str(cmd)),
                     [os.path.normpath(str(node_exe)), os.path.normpath(str(js_entry))],
                 )
-                # Prefer native codex.exe if present
+                # 存在同包内置原生 codex.exe 时优先直连，绕过 node/cmd 包装层
                 vendor_exe = pkg_bin / "codex.exe"
                 vendor_exe.write_text("", encoding="utf-8")
                 self.assertEqual(
                     discovery_mod.resolve_launch_command(str(cmd)),
                     [os.path.normpath(str(vendor_exe))],
                 )
+
+    def test_resolve_which_windows_skips_cwd_and_prefers_exe_over_cmd(self) -> None:
+        """验证 Windows PATH 探测跳过当前工作目录（防 CWD 劫持）且优先返回 .exe。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd_dir = Path(tmp) / "cwd"
+            bin_dir = Path(tmp) / "bin"
+            cwd_dir.mkdir()
+            bin_dir.mkdir()
+            (cwd_dir / "codex.exe").write_text("", encoding="utf-8")
+            real_cmd = bin_dir / "codex.cmd"
+            real_exe = bin_dir / "codex.exe"
+            real_cmd.write_text("@echo off\n", encoding="utf-8")
+            real_exe.write_text("", encoding="utf-8")
+
+            orig_cwd = os.getcwd()
+            try:
+                os.chdir(cwd_dir)
+                with (
+                    mock.patch.object(discovery_mod.sys, "platform", "win32"),
+                    mock.patch.dict(os.environ, {"PATH": f".{os.pathsep}{cwd_dir}{os.pathsep}{bin_dir}"}),
+                ):
+                    resolved = discovery_mod._resolve_which_windows()
+            finally:
+                os.chdir(orig_cwd)
+            self.assertEqual(resolved, os.path.normpath(str(real_exe)))
 
     def test_posix_requires_execute_bit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -170,28 +216,62 @@ class TestDiscoveryHardening(unittest.TestCase):
                 self.assertFalse(discovery_mod._is_usable_executable(str(script)))
 
     def test_query_appx_install_location_handles_non_utf8_bytes_safely(self) -> None:
+        """验证 PowerShell Appx 查询显式隔离 stdin=DEVNULL 并安全容错非 UTF-8 字节流。"""
         real_run = subprocess.run
-        # Spawn Python printing raw non-UTF-8 GBK-like bytes (0xbe) to stdout & stderr
-        py_code = "import sys; sys.stdout.buffer.write(b'\\xbe\\xff\\n'); sys.stderr.buffer.write(b'err\\xbe\\n'); sys.exit(1)"
+        # 启动子 Python 向 stdout/stderr 写入非法 UTF-8 字节序列以验证 errors="replace"
+        py_code = (
+            "import sys; "
+            "sys.stdout.buffer.write(b'\\xbe\\xff\\n'); "
+            "sys.stderr.buffer.write(b'err\\xbe\\n'); "
+            "sys.exit(1)"
+        )
         with (
             mock.patch.object(discovery_mod, "resolve_system_exe", return_value=sys.executable),
             mock.patch.object(
                 discovery_mod.subprocess,
                 "run",
-                side_effect=lambda args, **kw: real_run([sys.executable, "-c", py_code], **{k: v for k, v in kw.items() if k != "creationflags"}),
+                side_effect=lambda args, **kw: real_run(
+                    [sys.executable, "-c", py_code],
+                    **{k: v for k, v in kw.items() if k not in {"creationflags", "stdin"}},
+                ),
             ) as run_mock,
         ):
             self.assertIsNone(discovery_mod._query_appx_install_location())
         _, kwargs = run_mock.call_args
+        self.assertEqual(kwargs.get("stdin"), subprocess.DEVNULL)
         self.assertEqual(kwargs.get("encoding"), "utf-8")
         self.assertEqual(kwargs.get("errors"), "replace")
 
 
 class TestGitAuditPathChunking(unittest.TestCase):
+    def test_run_git_sets_stdin_devnull_when_no_input(self) -> None:
+        """验证无输入时 _run_git 显式传 stdin=DEVNULL，防止 Windows stdio 管道死锁。"""
+        with (
+            mock.patch.object(git_audit_mod, "resolve_system_exe", return_value="git"),
+            mock.patch.object(git_audit_mod.subprocess, "run") as run_mock,
+        ):
+            git_audit_mod._run_git(".", ["status"])
+            _, kw_no_input = run_mock.call_args
+            self.assertEqual(kw_no_input.get("stdin"), subprocess.DEVNULL)
+            self.assertNotIn("input", kw_no_input)
+
+            run_mock.reset_mock()
+            git_audit_mod._run_git(".", ["apply"], input_data="patch")
+            _, kw_with_input = run_mock.call_args
+            self.assertEqual(kw_with_input.get("input"), "patch")
+            self.assertNotIn("stdin", kw_with_input)
+
     def test_compute_git_delta_chunks_large_path_lists_under_windows_limit(self) -> None:
+        """验证变更文件列表过长时按字符上限分批调用 git diff，避免 Windows 命令行超长。"""
         calls: list[list[str]] = []
 
-        def fake_run_git(cwd, args, timeout_sec=10.0, *, input_data=None):
+        def fake_run_git(
+            cwd: str,
+            args: list[str],
+            timeout_sec: float = 10.0,
+            *,
+            input_data: str | None = None,
+        ) -> subprocess.CompletedProcess[str]:
             calls.append(args)
             if args[0] == "rev-parse":
                 return subprocess.CompletedProcess(args, 0, stdout=f"{cwd}\n", stderr="")
@@ -212,7 +292,15 @@ class TestGitAuditPathChunking(unittest.TestCase):
             self.assertLess(sum(len(arg) for arg in c), 10000)
 
     def test_git_audit_ignores_agents_runtime_directory_by_default(self) -> None:
-        def fake_run_git(cwd, args, timeout_sec=10.0, *, input_data=None):
+        """验证 .agents-runtime 运行时缓存目录被 Git 变更审计自动过滤。"""
+
+        def fake_run_git(
+            cwd: str,
+            args: list[str],
+            timeout_sec: float = 10.0,
+            *,
+            input_data: str | None = None,
+        ) -> subprocess.CompletedProcess[str]:
             if args[0] == "rev-parse":
                 return subprocess.CompletedProcess(args, 0, stdout=f"{cwd}\n", stderr="")
             if args[0] == "status":
@@ -399,7 +487,7 @@ class TestClientSecurityHardening(unittest.TestCase):
         worker_finished = threading.Event()
         interrupt_calls: list[tuple[str, str]] = []
 
-        def fake_request(method: str, params: dict, timeout_sec: float = 30.0) -> dict:
+        def fake_request(method: str, params: dict[str, Any], timeout_sec: float = 30.0) -> dict[str, Any]:
             if method == "thread/start":
                 return {"thread": {"id": "th-race"}}
             if method == "turn/start":
@@ -411,13 +499,18 @@ class TestClientSecurityHardening(unittest.TestCase):
                 interrupted.set()
                 q = self.client._thread_queues.get("th-race")
                 if q is not None:
-                    q.put({"method": "turn/completed", "params": {"turn": {"id": "turn-race", "status": "interrupted"}}})
+                    q.put(
+                        {
+                            "method": "turn/completed",
+                            "params": {"turn": {"id": "turn-race", "status": "interrupted"}},
+                        }
+                    )
                 return {}
             return {}
 
         orig_finish = self.client.telemetry.finish_call
 
-        def wrapped_finish(*args, **kwargs):
+        def wrapped_finish(*args: Any, **kwargs: Any) -> dict[str, Any]:
             try:
                 return orig_finish(*args, **kwargs)
             finally:
@@ -461,12 +554,152 @@ class TestClientSecurityHardening(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.client.start_task(prompt="overflow", cwd=self.tmp)
 
+    def test_whitespace_only_optional_args_fall_back_to_ask_scratch_dir_and_none(self) -> None:
+        """验证空白 cwd 在 codex_ask 中回退到隔离临时目录，空白可选参数归一化为 None。"""
+        captured: dict[str, Any] = {}
+
+        def fake_execute_turn(**kwargs: Any) -> dict[str, Any]:
+            captured.update(kwargs)
+            return {
+                "status": "completed",
+                "thread_id": "th-ws",
+                "model": "default-m",
+                "reasoning_effort": "medium",
+                "sandbox": "read-only",
+                "cwd": kwargs["cwd"],
+                "text": "ok",
+            }
+
+        with (
+            mock.patch.object(self.client, "_execute_turn", side_effect=fake_execute_turn),
+            mock.patch.dict(os.environ, {"CODEX_ALLOWED_ROOTS": str(Path(self.tmp) / "other")}),
+        ):
+            res = self.client.ask(
+                prompt="check",
+                cwd="   ",
+                model="  ",
+                reasoning_effort="\t",
+                thread_id="   ",
+            )
+
+        self.assertEqual(res["status"], "completed")
+        self.assertNotEqual(
+            client_mod._norm_path_for_cmp(captured["cwd"]),
+            client_mod._norm_path_for_cmp(os.getcwd()),
+        )
+        self.assertEqual(captured["cwd"], self.client._get_ask_cwd())
+        self.assertIsNone(captured["model"])
+        self.assertIsNone(captured["reasoning_effort"])
+        self.assertIsNone(captured["thread_id"])
+        self.assertIsNone(server_mod._optional_str({"cwd": "   "}, "cwd"))
+        self.assertEqual(server_mod._optional_str({"model": " gpt-5.4 "}, "model"), "gpt-5.4")
+
+    def test_workspace_write_tasks_serialize_per_normalized_cwd(self) -> None:
+        """验证同工作区多个 workspace-write 任务按规范化 cwd 严格串行，而 read-only 不受写锁阻塞。"""
+        first_entered = threading.Event()
+        release_first = threading.Event()
+        second_entered = threading.Event()
+        ro_entered = threading.Event()
+
+        def fake_execute_turn(*, prompt: str, cwd: str, sandbox: str, **kwargs: Any) -> dict[str, Any]:
+            if prompt == "w1":
+                first_entered.set()
+                if not release_first.wait(timeout=5.0):
+                    raise RuntimeError("First write task was not released")
+            elif prompt == "w2":
+                second_entered.set()
+            elif prompt == "ro":
+                ro_entered.set()
+            return {"status": "completed", "thread_id": f"th-{prompt}", "sandbox": sandbox, "cwd": cwd, "text": "ok"}
+
+        ws_upper = self.tmp.upper() if sys.platform == "win32" else self.tmp
+        with (
+            mock.patch.object(self.client, "_execute_turn", side_effect=fake_execute_turn),
+            mock.patch.object(client_mod, "get_git_status_map", return_value=None),
+            mock.patch.object(
+                client_mod,
+                "compute_git_delta",
+                return_value={"is_git_repo": False, "changed_files": [], "diff_stat": ""},
+            ),
+        ):
+            t1_done = threading.Event()
+            t2_done = threading.Event()
+            t3_done = threading.Event()
+
+            def _run(prompt: str, cwd_arg: str, sandbox: str, done_ev: threading.Event) -> None:
+                try:
+                    self.client.run_task(prompt=prompt, cwd=cwd_arg, sandbox=sandbox)
+                finally:
+                    done_ev.set()
+
+            t1 = threading.Thread(target=_run, args=("w1", self.tmp, "workspace-write", t1_done))
+            t2 = threading.Thread(target=_run, args=("w2", ws_upper, "workspace-write", t2_done))
+            t3 = threading.Thread(target=_run, args=("ro", self.tmp, "read-only", t3_done))
+            t1.start()
+            self.assertTrue(first_entered.wait(timeout=3.0))
+            t2.start()
+            t3.start()
+            # 只读任务应立即并发进入，而第二个写入任务必须等待第一个释放锁
+            self.assertTrue(ro_entered.wait(timeout=2.0))
+            self.assertTrue(t3_done.wait(timeout=2.0))
+            self.assertFalse(second_entered.is_set())
+            release_first.set()
+            self.assertTrue(t1_done.wait(timeout=3.0))
+            self.assertTrue(t2_done.wait(timeout=3.0))
+            t1.join()
+            t2.join()
+            t3.join()
+
+        self.assertTrue(second_entered.is_set())
+        self.assertEqual(self.client._cwd_write_locks, {})
+
+    def test_terminate_proc_locked_skips_stdout_close_while_reader_alive(self) -> None:
+        """验证读取线程仍存活时跳过跨线程 proc.stdout.close()，且 _reader_loop 安全退出管道关闭异常。"""
+        proc = mock.Mock()
+        proc.stdin = mock.Mock()
+        proc.stdout = mock.Mock()
+        proc.stderr = mock.Mock()
+        proc.stdout.readline.side_effect = ValueError("I/O operation on closed file")
+
+        alive_reader = mock.Mock()
+        alive_reader.is_alive.return_value = True
+        stderr_thread = mock.Mock()
+
+        with self.client._state_lock:
+            self.client._proc = proc
+            self.client._reader_thread = alive_reader
+            self.client._stderr_thread = stderr_thread
+
+        with mock.patch.object(client_mod, "terminate_process_tree") as term_mock:
+            with self.client._lifecycle_lock:
+                self.client._terminate_proc_locked()
+
+        term_mock.assert_called_once_with(proc, timeout=5.0)
+        alive_reader.join.assert_called_once_with(timeout=1.0)
+        proc.stdout.close.assert_not_called()
+
+        # 读取线程自身遇到关闭异常时应安静收敛并关闭自有 stdout
+        proc2 = mock.Mock()
+        proc2.stdout = mock.Mock()
+        proc2.stdout.readline.side_effect = OSError("pipe broken")
+        stderr_done = mock.Mock()
+        self.client._reader_loop(proc2, stderr_done)
+        stderr_done.join.assert_called_once_with(timeout=0.5)
+        proc2.stdout.close.assert_called_once()
+
 
 class TestServerSecurityAndConcurrency(unittest.TestCase):
     def test_open_monitor_does_not_leak_history_prompts_into_llm_text(self) -> None:
+        """验证面板开启工具仅向模型返回脱敏汇总统计，不泄露历史提示词与错误原文。"""
         client = mock.Mock()
         client.get_telemetry.return_value = {
-            "active_calls": [{"call_id": "c1", "prompt_preview": "SECRET_ACTIVE_PROMPT", "steps": [{"label": "STEP_SECRET"}]}],
+            "active_calls": [
+                {
+                    "call_id": "c1",
+                    "prompt_preview": "SECRET_ACTIVE_PROMPT",
+                    "steps": [{"label": "STEP_SECRET"}],
+                }
+            ],
             "stats": {
                 "today_calls": 2,
                 "total_calls": 5,
@@ -485,7 +718,13 @@ class TestServerSecurityAndConcurrency(unittest.TestCase):
                     "error": "SENSITIVE_ERROR_MSG",
                 }
             ],
-            "quota": {"available": True, "mode": "chatgpt_official", "plan_type": "plus", "primary": {"remaining_percent": 80}, "secondary": {"remaining_percent": 70}},
+            "quota": {
+                "available": True,
+                "mode": "chatgpt_official",
+                "plan_type": "plus",
+                "primary": {"remaining_percent": 80},
+                "secondary": {"remaining_percent": 70},
+            },
         }
 
         for tool_name in ("codex_open_monitor", "codex_open_status"):
@@ -511,47 +750,68 @@ class TestServerSecurityAndConcurrency(unittest.TestCase):
             "history": [{"prompt_preview": "P" * 5000, "summary_preview": "S" * 5000} for _ in range(100)],
         }
         bounded = server_mod._bound_structured_content(huge)
-        self.assertLessEqual(len(json.dumps(bounded, ensure_ascii=False).encode("utf-8")), server_mod.MAX_STRUCTURED_BYTES)
+        self.assertLessEqual(
+            len(json.dumps(bounded, ensure_ascii=False).encode("utf-8")),
+            server_mod.MAX_STRUCTURED_BYTES,
+        )
         bounded_text = server_mod._bound_text_output("X" * (server_mod.MAX_TEXT_BYTES + 1000))
         self.assertLessEqual(len(bounded_text.encode("utf-8")), server_mod.MAX_TEXT_BYTES)
 
     def test_control_plane_not_starved_by_blocked_task_workers(self) -> None:
+        """验证任务线程池打满时，控制平面（状态查询/取消）仍可通过独立线程池即时响应。"""
         gate = threading.Event()
         all_tasks_entered = threading.Event()
         entered_count = 0
         lock = threading.Lock()
 
-        def slow_ask(**kwargs):
+        def slow_ask(**kwargs: Any) -> dict[str, Any]:
             nonlocal entered_count
             with lock:
                 entered_count += 1
                 if entered_count == 4:
                     all_tasks_entered.set()
             gate.wait(timeout=5.0)
-            return {"status": "completed", "model": "m", "reasoning_effort": "low", "sandbox": "read-only", "thread_id": "t", "text": "ok"}
+            return {
+                "status": "completed",
+                "model": "m",
+                "reasoning_effort": "low",
+                "sandbox": "read-only",
+                "thread_id": "t",
+                "text": "ok",
+            }
 
         fake_client = mock.MagicMock()
         fake_client.ask.side_effect = slow_ask
         fake_client.task_status.return_value = {"job_id": "j1", "status": "running"}
 
         requests = [
-            {"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": "codex_ask", "arguments": {"prompt": f"p{i}"}}}
+            {
+                "jsonrpc": "2.0",
+                "id": i,
+                "method": "tools/call",
+                "params": {"name": "codex_ask", "arguments": {"prompt": f"p{i}"}},
+            }
             for i in range(1, 5)
         ]
-        ctrl_req = {"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {"name": "codex_task_status", "arguments": {"job_id": "j1"}}}
+        ctrl_req = {
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {"name": "codex_task_status", "arguments": {"job_id": "j1"}},
+        }
 
-        # Build a live pipe for stdin so main() processes 4 tasks then 1 control call while tasks block
+        # 使用真实管道向 stdin 依次注入 4 个阻塞任务与 1 个控制面请求
         read_fd, write_fd = os.pipe()
         out_buf = BytesIO()
         ctrl_seen = threading.Event()
 
-        def capture_write(msg):
+        def capture_write(msg: dict[str, Any]) -> None:
             out_buf.write((json.dumps(msg) + "\n").encode("utf-8"))
             if msg.get("id") == 99:
                 ctrl_seen.set()
 
         class _BufWrapper:
-            def __init__(self, stream):
+            def __init__(self, stream: Any) -> None:
                 self.buffer = stream
 
         with os.fdopen(read_fd, "rb", closefd=True) as r_stream:
@@ -560,7 +820,7 @@ class TestServerSecurityAndConcurrency(unittest.TestCase):
                 w_stream.write((json.dumps(r) + "\n").encode("utf-8"))
             w_stream.flush()
 
-            def _feed_ctrl_and_close():
+            def _feed_ctrl_and_close() -> None:
                 all_tasks_entered.wait(timeout=3.0)
                 w_stream.write((json.dumps(ctrl_req) + "\n").encode("utf-8"))
                 w_stream.flush()
@@ -581,12 +841,61 @@ class TestServerSecurityAndConcurrency(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue(ctrl_seen.is_set(), "Control-plane tool was starved by blocked task workers!")
 
+    def test_stdin_eof_shuts_down_client_before_waiting_on_task_pool(self) -> None:
+        """验证 stdin EOF 时在线程池退出等待前先执行 client.shutdown()，避免阻塞在未完成的后台任务上。"""
+        task_entered = threading.Event()
+        unblock_task = threading.Event()
+
+        def blocked_ask(**kwargs: Any) -> dict[str, Any]:
+            task_entered.set()
+            if not unblock_task.wait(timeout=3.0):
+                raise RuntimeError("client.shutdown() was not called before ThreadPoolExecutor wait")
+            return {"status": "completed", "model": "m", "text": "unblocked"}
+
+        fake_client = mock.MagicMock()
+        fake_client.ask.side_effect = blocked_ask
+        fake_client.shutdown.side_effect = unblock_task.set
+
+        req = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "codex_ask", "arguments": {"prompt": "slow"}},
+        }
+
+        read_fd, write_fd = os.pipe()
+
+        class _BufWrapper:
+            def __init__(self, stream: Any) -> None:
+                self.buffer = stream
+
+        with os.fdopen(read_fd, "rb", closefd=True) as r_stream:
+            w_stream = os.fdopen(write_fd, "wb", closefd=True)
+            w_stream.write((json.dumps(req) + "\n").encode("utf-8"))
+            w_stream.flush()
+
+            def _close_on_enter() -> None:
+                task_entered.wait(timeout=3.0)
+                w_stream.close()
+
+            threading.Thread(target=_close_on_enter, daemon=True).start()
+            with (
+                mock.patch.object(server_mod, "CodexAppServerClient", return_value=fake_client),
+                mock.patch.object(server_mod, "_write_stdout"),
+                mock.patch.object(server_mod.sys, "stdin", _BufWrapper(r_stream)),
+            ):
+                rc = server_mod.main([])
+
+        self.assertEqual(rc, 0)
+        self.assertTrue(unblock_task.is_set())
+        self.assertGreaterEqual(fake_client.shutdown.call_count, 1)
+
     def test_oversized_stdio_line_returns_error(self) -> None:
         oversized = b"x" * (server_mod.MAX_STDIO_LINE_BYTES + 100) + b"\n"
         buf = BytesIO(oversized)
 
         class _BufWrapper:
-            def __init__(self, stream):
+            def __init__(self, stream: Any) -> None:
                 self.buffer = stream
 
         with mock.patch.object(server_mod.sys, "stdin", _BufWrapper(buf)):
@@ -614,7 +923,7 @@ class TestServerSecurityAndConcurrency(unittest.TestCase):
         broken_buf.write.side_effect = BrokenPipeError("pipe closed")
 
         class _BufWrapper:
-            def __init__(self, stream):
+            def __init__(self, stream: Any) -> None:
                 self.buffer = stream
 
         with mock.patch.object(server_mod.sys, "stdout", _BufWrapper(broken_buf)):

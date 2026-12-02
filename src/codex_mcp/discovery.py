@@ -14,7 +14,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, TypedDict, cast
 
-from codex_mcp._platform import popen_kwargs, resolve_system_exe, safe_home, safe_is_file
+from codex_mcp._platform import popen_kwargs, resolve_system_exe, safe_home, safe_is_dir, safe_is_file
 
 # 用于从安装路径中提取版本号，按最新版本优先排序
 _VERSION_RE: re.Pattern[str] = re.compile(r"(\d+(?:\.\d+)+)")
@@ -102,6 +102,7 @@ def _query_appx_install_location() -> str | None:
     if not ps_exe:
         return None
     try:
+        # 显式隔离 stdin=DEVNULL，避免在 stdio MCP 服务下继承父进程输入管道
         proc = subprocess.run(
             [
                 ps_exe,
@@ -110,6 +111,7 @@ def _query_appx_install_location() -> str | None:
                 "-Command",
                 "(Get-AppxPackage OpenAI.Codex).InstallLocation",
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -141,9 +143,7 @@ def _extract_windowsapps_root_from_config(config_path: Path) -> str | None:
 def _find_npm_vendor_codex_exe(npm_root_or_bin: Path) -> str | None:
     """在 npm/pnpm 全局目录中定位 `@openai/codex` 内置的原生 `codex.exe` 二进制文件。"""
     pkg_dir = (
-        npm_root_or_bin / "node_modules" / "@openai" / "codex"
-        if npm_root_or_bin.name != "codex"
-        else npm_root_or_bin
+        npm_root_or_bin / "node_modules" / "@openai" / "codex" if npm_root_or_bin.name != "codex" else npm_root_or_bin
     )
     direct = pkg_dir / "bin" / "codex.exe"
     if _is_usable_executable(str(direct)):
@@ -169,36 +169,46 @@ def _ide_extension_candidates(home: Path, *, windows: bool) -> list[str]:
 
 
 def _resolve_which_windows() -> str | None:
-    """通过 Windows PATH 解析 Codex，优先原生 `.exe` 并自动穿透 npm `.cmd` 包装层。"""
-    exe_hit = shutil.which("codex.exe")
-    if exe_hit and _is_usable_executable(exe_hit):
-        return os.path.normpath(exe_hit)
+    """在跳过当前工作目录（防止 CWD 劫持）的前提下扫描 Windows PATH 解析 Codex，优先原生 `.exe` 并穿透 npm `.cmd`。"""
+    path_env = os.environ.get("PATH", "")
+    pathext_raw = os.environ.get("PATHEXT") or ".EXE;.CMD;.BAT;.COM"
+    pathext = [
+        ext.lower() for ext in pathext_raw.split(";") if ext.strip() and ext.strip().lower() in _WINDOWS_VALID_EXTS
+    ]
+    if not pathext:
+        pathext = [".exe", ".cmd", ".bat", ".com"]
+    # 检索 PATH 时优先原生可执行文件（.exe/.com），其次批处理包装脚本（.cmd/.bat）
+    ordered_exts = sorted(
+        pathext,
+        key=lambda e: 0 if e in {".exe", ".com"} else 1,
+    )
+    try:
+        cwd_norm = os.path.normcase(os.path.abspath(os.getcwd()))
+    except OSError:
+        cwd_norm = ""
 
-    hit = shutil.which("codex")
-    if not hit:
-        return None
-
-    hit_path = Path(hit)
-    ext = hit_path.suffix.lower()
-    if ext not in _WINDOWS_VALID_EXTS:
-        # 拒绝 .ps1 或无扩展名的 shell shim，尝试查找同目录下的 .exe/.cmd/.bat 兄弟文件
-        for alt_ext in (".exe", ".cmd", ".bat"):
-            alt = hit_path.with_suffix(alt_ext)
-            if _is_usable_executable(str(alt)):
-                if alt_ext in {".cmd", ".bat"}:
-                    vendor = _find_npm_vendor_codex_exe(alt.parent)
-                    if vendor:
-                        return vendor
-                return os.path.normpath(str(alt))
-        return None
-
-    if ext in {".cmd", ".bat"}:
-        vendor = _find_npm_vendor_codex_exe(hit_path.parent)
-        if vendor:
-            return vendor
-
-    if _is_usable_executable(hit):
-        return os.path.normpath(hit)
+    for raw_dir in path_env.split(os.pathsep):
+        entry = raw_dir.strip().strip('"')
+        if not entry or entry == ".":
+            continue
+        try:
+            # 跳过与当前工作目录相同的 PATH 条目，防止恶意工作区植入同名 codex.exe / codex.cmd
+            if cwd_norm and os.path.normcase(os.path.abspath(entry)) == cwd_norm:
+                continue
+        except OSError:
+            continue
+        base_dir = Path(entry)
+        if not safe_is_dir(base_dir):
+            continue
+        for ext in ordered_exts:
+            cand = base_dir / f"codex{ext}"
+            if not _is_usable_executable(str(cand)):
+                continue
+            if ext in {".cmd", ".bat"}:
+                vendor = _find_npm_vendor_codex_exe(cand.parent)
+                if vendor:
+                    return vendor
+            return os.path.normpath(str(cand))
     return None
 
 
@@ -312,9 +322,7 @@ def _linux_probe_candidates() -> list[str]:
     ]
     candidates.extend(_safe_glob(str(home / ".nvm" / "versions" / "node" / "*" / "bin" / "codex")))
     candidates.extend(_safe_glob(str(home / ".fnm" / "node-versions" / "*" / "installation" / "bin" / "codex")))
-    fnm_local_share = str(
-        home / ".local" / "share" / "fnm" / "node-versions" / "*" / "installation" / "bin" / "codex"
-    )
+    fnm_local_share = str(home / ".local" / "share" / "fnm" / "node-versions" / "*" / "installation" / "bin" / "codex")
     candidates.extend(_safe_glob(fnm_local_share))
     candidates.extend(_ide_extension_candidates(home, windows=False))
     return candidates
@@ -469,9 +477,7 @@ def read_codex_defaults(codex_home: Path | None = None) -> CodexDefaults:
                                 if isinstance(effort_val, str) and effort_val:
                                     supported_levels.append(effort_val)
 
-                    display_name = (
-                        display_name_raw if isinstance(display_name_raw, str) and display_name_raw else slug
-                    )
+                    display_name = display_name_raw if isinstance(display_name_raw, str) and display_name_raw else slug
                     cached_models[slug] = {
                         "slug": slug,
                         "display_name": display_name,

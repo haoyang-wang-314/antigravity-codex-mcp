@@ -1,7 +1,9 @@
+// 支持的中英文界面语言类型与本地持久化键名
 export type Lang = "zh" | "en";
 
 const STORAGE_KEY = "codex_mcp_ui_lang";
 
+// 中英文双语 UI 文案词典
 const MESSAGES = {
   zh: {
     monitorTitle: "Codex Monitor",
@@ -16,7 +18,7 @@ const MESSAGES = {
     updated: "已更新",
     refreshFailed: "刷新失败",
     clearHistory: "清空历史",
-    clearConfirm: "确定清空本地所有 Codex 调用遥测历史吗？",
+    clearConfirmBtn: "确认清空?",
     clearedToast: "已清空历史记录",
     tabOverview: "概览",
     tabTimeline: "调用历史",
@@ -58,6 +60,8 @@ const MESSAGES = {
     cancel: "中断",
     cancelling: "正在中断…",
     cancelledToast: "已发送中断指令",
+    cancelFailed: "中断失败：{msg}",
+    actionFailed: "操作失败：{msg}",
     kpiCalls: "调用次数（今日 / 累计）",
     kpiSuccess: "{rate}% 成功 · {failed} 失败",
     kpiNoCalls: "暂无调用",
@@ -113,7 +117,7 @@ const MESSAGES = {
     cliDefault: "CLI 默认",
     threadsTitle: "活跃 App-Server 线程",
     resetServer: "重置服务",
-    resetConfirm: "确定重置本机 codex app-server 进程并清理内存中的线程状态吗？",
+    resetConfirmBtn: "确认重置?",
     resetToast: "已重置 Codex app-server",
     noThreads: "当前没有活跃线程",
     closeThread: "关闭",
@@ -162,7 +166,7 @@ const MESSAGES = {
     updated: "Updated",
     refreshFailed: "Refresh failed",
     clearHistory: "Clear History",
-    clearConfirm: "Clear all locally persisted Codex call telemetry?",
+    clearConfirmBtn: "Confirm Clear?",
     clearedToast: "Telemetry history cleared",
     tabOverview: "Overview",
     tabTimeline: "Timeline",
@@ -204,6 +208,8 @@ const MESSAGES = {
     cancel: "Cancel",
     cancelling: "Cancelling…",
     cancelledToast: "Cancellation requested",
+    cancelFailed: "Cancel failed: {msg}",
+    actionFailed: "Action failed: {msg}",
     kpiCalls: "Calls (Today / Total)",
     kpiSuccess: "{rate}% success · {failed} failed",
     kpiNoCalls: "No calls yet",
@@ -259,7 +265,7 @@ const MESSAGES = {
     cliDefault: "CLI default",
     threadsTitle: "Active App-Server Threads",
     resetServer: "Reset Server",
-    resetConfirm: "Reset the local codex app-server process and clear tracked threads?",
+    resetConfirmBtn: "Confirm Reset?",
     resetToast: "Codex app-server reset",
     noThreads: "No active app-server threads",
     closeThread: "Close",
@@ -299,12 +305,13 @@ const MESSAGES = {
 
 export type MessageKey = keyof typeof MESSAGES.en;
 
+// 优先读取本地偏好，沙箱禁用存储时回退至浏览器语言环境
 function detectInitialLang(): Lang {
   try {
     const saved = window.localStorage.getItem(STORAGE_KEY);
     if (saved === "zh" || saved === "en") return saved;
   } catch {
-    // Embedded webviews may restrict localStorage.
+    // 嵌入式 WebView 沙箱可能禁止访问 localStorage，忽略异常并回退
   }
   const nav = (typeof navigator !== "undefined" ? navigator.language : "en") || "en";
   return nav.toLowerCase().startsWith("zh") ? "zh" : "en";
@@ -317,13 +324,14 @@ export function getLang(): Lang {
   return currentLang;
 }
 
+// 切换当前语言并通知所有已订阅组件重绘
 export function setLang(lang: Lang): void {
   if (currentLang === lang) return;
   currentLang = lang;
   try {
     window.localStorage.setItem(STORAGE_KEY, lang);
   } catch {
-    // Ignore storage errors in sandboxed frames.
+    // 沙箱 iframe 下忽略持久化异常
   }
   document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
   listeners.forEach((cb) => cb(lang));
@@ -339,6 +347,7 @@ export function onLangChange(cb: (lang: Lang) => void): void {
   listeners.add(cb);
 }
 
+// 按当前语言解析文案模板并替换 `{key}` 占位符
 export function t(key: MessageKey, params?: Record<string, string | number>): string {
   let text: string = MESSAGES[currentLang][key] ?? MESSAGES.en[key];
   if (params) {

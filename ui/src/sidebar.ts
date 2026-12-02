@@ -4,19 +4,21 @@ import { ICONS, stepKindIcon } from "./icons.js";
 import { ParticleOrb, resolveOrbPhase, type OrbState } from "./particle-orb.js";
 import {
   applyThemeFromContext,
+  callToolOrThrow,
   copyWithFeedback,
   escapeHtml,
   extractStructuredPayload,
   flashCopyButton,
   formatClockTime,
   formatDuration,
+  formatElapsed,
   formatTokens,
   FROSTED_BASE_CSS,
+  handleCancelTaskClick,
   openFileInAuxPane,
   renderFileChips,
   renderLangButton,
   shortCwd,
-  showToast,
   toFiniteNumber,
   type TelemetryRecord,
   type TelemetrySnapshot,
@@ -168,6 +170,7 @@ function phaseTitle(phase: OrbState, elapsed: string): string {
   }
 }
 
+// 挂载侧栏外框骨架与高清粒子球画布，语言切换时重建骨架
 function mountShell(): void {
   orb?.destroy();
   orb = null;
@@ -213,6 +216,7 @@ function mountShell(): void {
   renderState(true);
 }
 
+// 根据当前快照记录局部更新侧栏视图（通过签名比对跳过无变更重绘）
 function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = false): void {
   const sig = rec
     ? JSON.stringify([
@@ -302,7 +306,7 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
     liveCallId = rec.call_id;
     const elapsedMs = toFiniteNumber(rec.elapsed_ms) ?? 0;
     liveStartMono = performance.now() - elapsedMs;
-    const elapsed = formatDuration(elapsedMs);
+    const elapsed = formatElapsed(elapsedMs);
     const pct = Math.min(92, 16 + steps.length * 14);
     if (titleEl) titleEl.textContent = phaseTitle(phase, elapsed);
     if (metaEl) metaEl.textContent = `${rec.model || "codex"} · ${pct}%`;
@@ -386,19 +390,21 @@ function renderState(force = false): void {
   renderRecord(latest, false, force);
 }
 
+// 通过 app-only 遥测工具拉取最新执行快照
 async function fetchTelemetry(): Promise<void> {
   try {
-    const res = await app.callServerTool({ name: "codex_get_telemetry", arguments: { limit: 5 } });
+    const res = await callToolOrThrow(app, "codex_get_telemetry", { limit: 5 });
     const data = extractStructuredPayload<TelemetrySnapshot>(res);
     if (data) {
       snapshot = data;
       renderState();
     }
   } catch {
-    // Ignore transient polling failures.
+    // 忽略后台轮询中的瞬时异常
   }
 }
 
+// 统一委托侧栏交互事件（语言切换、Thread ID 复制、侧栏打开文件、任务中断）
 root.addEventListener("click", async (event) => {
   const button = (event.target as HTMLElement).closest("button");
   if (!button) return;
@@ -416,21 +422,18 @@ root.addEventListener("click", async (event) => {
     return;
   }
   if (button.dataset.cancel) {
-    button.disabled = true;
-    button.textContent = t("cancelling");
-    await app.callServerTool({ name: "codex_cancel_task", arguments: { job_id: button.dataset.cancel } });
-    showToast(t("cancelledToast"));
-    await fetchTelemetry();
+    await handleCancelTaskClick(app, button, button.dataset.cancel, fetchTelemetry);
   }
 });
 
 onLangChange(() => mountShell());
 
+// 250ms 本地单调时钟刷新（纯整数秒，页面隐藏时自动跳过）
 window.setInterval(() => {
   if (document.hidden || liveStartMono === null || !liveCallId) return;
   const titleEl = document.getElementById("sb-title");
   if (!titleEl) return;
-  const elapsed = formatDuration(performance.now() - liveStartMono);
+  const elapsed = formatElapsed(performance.now() - liveStartMono);
   titleEl.textContent = phaseTitle(livePhase, elapsed);
 }, 250);
 
@@ -455,6 +458,7 @@ app.onhostcontextchanged = (ctx) => {
   orb?.redraw();
 };
 
+// 先挂载骨架与回调监听再建立 MCP App 握手，避免遗漏初始 tool-result 通知
 mountShell();
 await app.connect();
 applyThemeFromContext(app.getHostContext());

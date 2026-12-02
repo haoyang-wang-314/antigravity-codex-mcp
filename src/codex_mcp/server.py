@@ -48,7 +48,7 @@ RESOURCES: list[dict[str, Any]] = [
         "uri": SIDEBAR_URI,
         "name": "Codex Execution Status",
         "description": (
-            "Minimalist right-pane execution monitor showing live 4-state morphing particle orb, "
+            "Minimalist right-pane execution monitor showing live 7-state morphing particle orb, "
             "progress, and step checklist."
         ),
         "mimeType": MIME_MCP_APP,
@@ -347,8 +347,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "codex_app_health",
         "description": (
-            "App-only tool: inspect official local Codex protocol health, auth mode, "
-            "binary path, and UI bundle status."
+            "App-only tool: inspect official local Codex protocol health, auth mode, binary path, and UI bundle status."
         ),
         "inputSchema": {
             "type": "object",
@@ -610,13 +609,14 @@ def _require_str(args: dict[str, Any], key: str) -> str:
 
 
 def _optional_str(args: dict[str, Any], key: str) -> str | None:
-    """校验可选字符串参数；为 `None` 时返回 `None`，非字符串时抛出 `ValueError`。"""
+    """校验可选字符串参数；为 `None` 或仅含空白字符时返回 `None`，非字符串时抛出 `ValueError`。"""
     val = args.get(key)
     if val is None:
         return None
     if not isinstance(val, str):
         raise ValueError(f"Parameter '{key}' must be a string.")
-    return val
+    cleaned = val.strip()
+    return cleaned or None
 
 
 def _optional_timeout(args: dict[str, Any], maximum: float) -> float | None:
@@ -689,7 +689,10 @@ def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) ->
     if name == "codex_app_health":
         return client.run_doctor()
     if name == "codex_app_quota":
-        return client.get_rate_limits(force=bool(args.get("force", False)))
+        raw_force = args.get("force", False)
+        if not isinstance(raw_force, bool):
+            raise ValueError("Parameter 'force' must be a boolean.")
+        return client.get_rate_limits(force=raw_force)
     raise LookupError(f"Unknown tool: {name}")
 
 
@@ -822,47 +825,52 @@ def main(argv: list[str] | None = None) -> int:
             ThreadPoolExecutor(max_workers=4, thread_name_prefix="mcp-task") as task_pool,
             ThreadPoolExecutor(max_workers=4, thread_name_prefix="mcp-ctrl") as control_pool,
         ):
-            while not stop_event.is_set():
-                raw_line, oversized = _read_bounded_stdin_line()
-                if raw_line is None:
-                    break
-                if oversized:
-                    _write_stdout(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": None,
-                            "error": {
-                                "code": -32600,
-                                "message": f"Request line exceeds {MAX_STDIO_LINE_BYTES} byte limit.",
-                            },
-                        }
-                    )
-                    continue
-                line = raw_line.strip()
-                if not line:
-                    continue
-                try:
-                    decoded: Any = json.loads(line.decode("utf-8"))
-                except (UnicodeDecodeError, ValueError):
-                    _write_stdout(
-                        {
-                            "jsonrpc": "2.0",
-                            "id": None,
-                            "error": {"code": -32700, "message": "Invalid JSON."},
-                        }
-                    )
-                    continue
+            try:
+                while not stop_event.is_set():
+                    raw_line, oversized = _read_bounded_stdin_line()
+                    if raw_line is None:
+                        break
+                    if oversized:
+                        _write_stdout(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": None,
+                                "error": {
+                                    "code": -32600,
+                                    "message": f"Request line exceeds {MAX_STDIO_LINE_BYTES} byte limit.",
+                                },
+                            }
+                        )
+                        continue
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        decoded: Any = json.loads(line.decode("utf-8"))
+                    except (UnicodeDecodeError, ValueError):
+                        _write_stdout(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": None,
+                                "error": {"code": -32700, "message": "Invalid JSON."},
+                            }
+                        )
+                        continue
 
-                if not isinstance(decoded, dict) or "id" not in decoded:
-                    continue
-                message = cast(dict[str, Any], decoded)
+                    if not isinstance(decoded, dict) or "id" not in decoded:
+                        continue
+                    message = cast(dict[str, Any], decoded)
 
-                if message.get("method") == "tools/call":
-                    tool_name = _as_str(_as_dict(message.get("params")).get("name"))
-                    pool = task_pool if tool_name in _TASK_TOOLS else control_pool
-                    pool.submit(_dispatch_request, client, message)
-                else:
-                    _dispatch_request(client, message)
+                    if message.get("method") == "tools/call":
+                        tool_name = _as_str(_as_dict(message.get("params")).get("name"))
+                        pool = task_pool if tool_name in _TASK_TOOLS else control_pool
+                        pool.submit(_dispatch_request, client, message)
+                    else:
+                        _dispatch_request(client, message)
+            finally:
+                # 必须在 ThreadPoolExecutor 退出等待（shutdown(wait=True)）前先关闭 Codex 子进程，
+                # 从而立即唤醒阻塞在读写或事件队列中的工作线程，避免 stdin EOF 时服务挂起
+                client.shutdown()
     finally:
         client.shutdown()
     return 0
