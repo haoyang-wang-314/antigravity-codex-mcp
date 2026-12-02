@@ -196,10 +196,20 @@ export function escapeHtml(value: unknown): string {
     .replaceAll("'", "&#39;");
 }
 
+export function toFiniteNumber(value: unknown): number | null {
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "string" && value.trim() !== "") {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
 export function formatDuration(ms?: number | null): string {
-  if (ms === undefined || ms === null || Number.isNaN(ms)) return "—";
-  if (ms < 1000) return `${Math.round(ms)}ms`;
-  const sec = ms / 1000;
+  const val = toFiniteNumber(ms);
+  if (val === null || val < 0) return "—";
+  if (val < 1000) return `${Math.round(val)}ms`;
+  const sec = val / 1000;
   if (sec < 60) return `${sec.toFixed(1)}s`;
   const m = Math.floor(sec / 60);
   const s = Math.round(sec % 60);
@@ -207,10 +217,11 @@ export function formatDuration(ms?: number | null): string {
 }
 
 export function formatTokens(n?: number | null): string {
-  if (n === undefined || n === null || Number.isNaN(n)) return "0";
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
-  if (n >= 10_000) return `${(n / 1000).toFixed(1)}K`;
-  return n.toLocaleString();
+  const val = toFiniteNumber(n);
+  if (val === null) return "0";
+  if (val >= 1_000_000) return `${(val / 1_000_000).toFixed(2)}M`;
+  if (val >= 10_000) return `${(val / 1000).toFixed(1)}K`;
+  return val.toLocaleString();
 }
 
 export function shortCwd(cwd?: string | null): string {
@@ -305,7 +316,7 @@ export function renderEffortPips(effort?: string | null, count?: number): string
         .map((i) => `<i class="${i <= Math.min(4, level) ? "on" : ""}" style="height:${4 + i * 2}px"></i>`)
         .join("")}</span>`
     : "";
-  return `<span class="pill pill-effort">${escapeHtml(effort || "default")}${bars}${count === undefined ? "" : ` · ${formatTokens(count)}`}</span>`;
+  return `<span class="pill pill-effort">${escapeHtml(effort || "default")}${bars}${count === undefined || count === null ? "" : ` · ${formatTokens(count)}`}</span>`;
 }
 
 export function renderColorizedDiff(diffStat: string): string {
@@ -332,9 +343,9 @@ export function cacheHitRate(usage: VialUsage): number {
 }
 
 export function renderTokenVial(usage: VialUsage): string {
-  const cached = Math.max(0, usage.cached_input_tokens || 0);
-  const input = Math.max(0, (usage.input_tokens || 0) - cached);
-  const output = Math.max(0, usage.output_tokens || 0);
+  const cached = Math.max(0, toFiniteNumber(usage.cached_input_tokens) ?? 0);
+  const input = Math.max(0, (toFiniteNumber(usage.input_tokens) ?? 0) - cached);
+  const output = Math.max(0, toFiniteNumber(usage.output_tokens) ?? 0);
   const total = Math.max(1, cached + input + output);
   const label = `${t("tokensCached")} ${formatTokens(cached)} · ${t("tokensInput")} ${formatTokens(input)} · ${t("tokensOutput")} ${formatTokens(output)}`;
   return `<div class="vial-track" role="img" aria-label="${escapeHtml(label)}" title="${escapeHtml(label)}">
@@ -353,7 +364,7 @@ export function renderTokenBreakdown(usage?: TokenUsage | null): string {
     [t("tokensOutput"), usage.output_tokens],
     [t("tokensReasoning"), usage.reasoning_output_tokens],
   ]
-    .map(([label, tokens]) => `<span>${escapeHtml(label)} <b class="mono tabular">${Number(tokens ?? 0).toLocaleString()}</b></span>`)
+    .map(([label, tokens]) => `<span>${escapeHtml(label)} <b class="mono tabular">${(toFiniteNumber(tokens) ?? 0).toLocaleString()}</b></span>`)
     .join("");
 }
 
@@ -447,27 +458,78 @@ export async function copyWithFeedback(text: string, label: string): Promise<voi
   }
 }
 
+function normalizeAbsolutePath(slashPath: string): { prefix: string; segments: string[] } | null {
+  if (!slashPath || slashPath.startsWith("//")) return null;
+  const driveMatch = slashPath.match(/^([a-z]):\/(.*)$/i);
+  let prefix: string;
+  let rest: string;
+  if (driveMatch) {
+    prefix = `${driveMatch[1].toUpperCase()}:/`;
+    rest = driveMatch[2];
+  } else if (slashPath.startsWith("/")) {
+    prefix = "/";
+    rest = slashPath.slice(1);
+  } else {
+    return null;
+  }
+  const segments: string[] = [];
+  for (const part of rest.split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (segments.length === 0) return null;
+      segments.pop();
+    } else {
+      segments.push(part);
+    }
+  }
+  return { prefix, segments };
+}
+
 function resolveFile(cwd: string, relPath: string): { uri: string; path: string } | null {
   const slash = (value: string) => value.replaceAll("\\", "/");
-  const absolute = /^(?:[a-z]:\/|\/)/i;
   const file = slash(relPath);
-  const full = absolute.test(file) ? file : `${slash(cwd).replace(/\/$/, "")}/${file}`;
-  if (!absolute.test(file) && !absolute.test(slash(cwd))) return null;
+  const base = slash(cwd);
+  // Reject empty paths, drive-relative paths (e.g. C:foo), and UNC paths (//host/share or \\host\share).
+  if (!file.trim() || file.startsWith("//") || base.startsWith("//") || /^[a-z]:(?!\/)/i.test(file)) {
+    return null;
+  }
+
+  const absolute = /^(?:[a-z]:\/|\/)/i;
+  let resolved: { prefix: string; segments: string[] } | null = null;
+
+  if (absolute.test(file)) {
+    resolved = normalizeAbsolutePath(file);
+  } else {
+    const baseNorm = normalizeAbsolutePath(base);
+    if (!baseNorm) return null;
+    // Ensure relative paths cannot escape cwd via '..' traversal.
+    const relSegments: string[] = [];
+    for (const part of file.split("/")) {
+      if (!part || part === ".") continue;
+      if (part === "..") {
+        if (relSegments.length === 0) return null;
+        relSegments.pop();
+      } else {
+        relSegments.push(part);
+      }
+    }
+    if (relSegments.length === 0) return null;
+    resolved = { prefix: baseNorm.prefix, segments: [...baseNorm.segments, ...relSegments] };
+  }
+
+  if (!resolved || resolved.segments.length === 0) return null;
+  const full = `${resolved.prefix}${resolved.segments.join("/")}`;
   const drive = /^[a-z]:\//i.test(full);
-  const unc = full.startsWith("//");
   const encoded = full
     .split("/")
     .map((part, i) => (drive && i === 0 ? part : encodeURIComponent(part)))
     .join("/");
-  const url = new URL(`file:${drive ? "///" : unc ? "" : "//"}${encoded}`);
-  const path = decodeURIComponent(url.pathname);
+  const url = new URL(`file:${drive ? "///" : "//"}${encoded}`);
+  if (url.host) return null;
+  const decodedPath = decodeURIComponent(url.pathname);
   return {
     uri: url.href,
-    path: drive
-      ? path.slice(1).replaceAll("/", "\\")
-      : unc
-        ? `\\\\${url.host}${path.replaceAll("/", "\\")}`
-        : path,
+    path: drive ? decodedPath.slice(1).replaceAll("/", "\\") : decodedPath,
   };
 }
 

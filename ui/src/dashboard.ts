@@ -27,6 +27,7 @@ import {
   SHIELD_SVG,
   shortCwd,
   showToast,
+  toFiniteNumber,
   triggerButtonSpin,
   type HealthPayload,
   type ModelListPayload,
@@ -252,7 +253,7 @@ const activeClocks = new Map<string, number>();
 let orbInstance: ParticleOrb | null = null;
 let activeOrbPhase: OrbState = "idle";
 
-const app = new App({ name: "Codex Monitor", version: "2.2.0" }, {});
+const app = new App({ name: "Codex Monitor", version: "3.0.0" }, {});
 const style = document.createElement("style");
 style.textContent = DASHBOARD_CSS;
 document.head.append(style);
@@ -522,16 +523,17 @@ function miniRingSvg(usedPct: number, toneColor: string): string {
 }
 
 function formatResetLabel(resetsAt?: number | null, isWeekly = false): string {
-  if (!resetsAt) return "";
+  const ts = toFiniteNumber(resetsAt);
+  if (!ts) return "";
   const nowSec = Math.floor(Date.now() / 1000);
-  const diffSec = Math.max(0, resetsAt - nowSec);
+  const diffSec = Math.max(0, ts - nowSec);
   if (!isWeekly && diffSec < 24 * 3600) {
     const h = Math.floor(diffSec / 3600);
     const m = Math.floor((diffSec % 3600) / 60);
     const span = h > 0 ? `${h}h ${m}m` : `${Math.max(1, m)}m`;
     return t("quotaResetIn", { time: span });
   }
-  const d = new Date(resetsAt * 1000);
+  const d = new Date(ts * 1000);
   const pad = (n: number) => String(n).padStart(2, "0");
   const stamp = `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   return t("quotaResetAt", { time: stamp });
@@ -539,8 +541,8 @@ function formatResetLabel(resetsAt?: number | null, isWeekly = false): string {
 
 function renderQuotaWindow(label: string, win: QuotaWindow | null | undefined, isWeekly: boolean): string {
   if (!win) return "";
-  const rem = Math.max(0, Math.min(100, win.remaining_percent));
-  const used = Math.max(0, Math.min(100, win.used_percent));
+  const rem = Math.max(0, Math.min(100, toFiniteNumber(win.remaining_percent) ?? 0));
+  const used = Math.max(0, Math.min(100, toFiniteNumber(win.used_percent) ?? 0));
   const toneClass = used >= 90 ? "q-err" : used >= 70 ? "q-warn" : "q-ok";
   const toneColor = used >= 90 ? "var(--fg-err)" : used >= 70 ? "var(--fg-warn)" : "var(--fg-bar-1)";
   const resetText = formatResetLabel(win.resets_at, isWeekly);
@@ -580,7 +582,8 @@ function renderQuotaCard(): string {
     </section>`;
   }
   const plan = (q.plan_type || "ChatGPT").toUpperCase();
-  const credits = q.reset_credits_available ? t("quotaCredits", { n: q.reset_credits_available }) : "";
+  const resetCredits = toFiniteNumber(q.reset_credits_available);
+  const credits = resetCredits ? t("quotaCredits", { n: resetCredits }) : "";
   return `
     <section class="fg-shell section">
       <div class="section-head">
@@ -620,11 +623,11 @@ function renderHealthCard(compact: boolean): string {
   if (!compact && h) {
     rows.push(
       [t("healthBinary"), h.codex_exe || "—", true],
-      [t("healthPython"), `Python ${h.python_version || "—"} · v${h.server_version || "2.2.0"}`, true],
+      [t("healthPython"), `Python ${h.python_version || "—"} · v${h.server_version || "3.0.0"}`, true],
     );
     if (h.ui_bundles) {
       const bSummary = Object.entries(h.ui_bundles)
-        .map(([k, v]) => `${k}.html (${v.exists ? `${Math.round(v.size_bytes / 1024)}KB` : "missing"})`)
+        .map(([k, v]) => `${k}.html (${v.exists ? `${Math.round((toFiniteNumber(v.size_bytes) ?? 0) / 1024)}KB` : "missing"})`)
         .join(" · ");
       rows.push([t("healthBundles"), bSummary, true]);
     }
@@ -681,7 +684,7 @@ function renderChart(days: TelemetryDay[]): string {
       <p class="notice">${escapeHtml(t("chartEmpty"))}</p>
     </section>`;
   }
-  const vals = days.map((d) => (chartMetric === "calls" ? d.calls : d.tokens));
+  const vals = days.map((d) => (chartMetric === "calls" ? (toFiniteNumber(d.calls) ?? 0) : (toFiniteNumber(d.tokens) ?? 0)));
   const maxVal = Math.max(1, ...vals);
   const lastIdx = days.length - 1;
   return `<section class="fg-shell section">
@@ -697,14 +700,17 @@ function renderChart(days: TelemetryDay[]): string {
       <div class="chart-bars">
         ${days
           .map((day, i) => {
-            const val = chartMetric === "calls" ? day.calls : day.tokens;
+            const calls = toFiniteNumber(day.calls) ?? 0;
+            const failed = toFiniteNumber(day.failed) ?? 0;
+            const tokens = toFiniteNumber(day.tokens) ?? 0;
+            const val = chartMetric === "calls" ? calls : tokens;
             const pct = val > 0 ? Math.max(8, Math.round((val / maxVal) * 100)) : 3;
-            const labelVal = chartMetric === "calls" ? String(day.calls) : formatTokens(day.tokens);
+            const labelVal = chartMetric === "calls" ? String(calls) : formatTokens(tokens);
             return `<div class="chart-col ${i === lastIdx ? "is-today" : ""}">
               <div class="chart-tooltip mono tabular">
                 <div style="font-weight:650;margin-bottom:2px;">${escapeHtml(day.date)}</div>
-                <div>${escapeHtml(t("chartCalls"))}: <b>${day.calls}</b> · ${escapeHtml(t("filterFailed"))}: <b>${day.failed}</b></div>
-                <div>Tokens: <b>${day.tokens.toLocaleString()}</b></div>
+                <div>${escapeHtml(t("chartCalls"))}: <b>${calls}</b> · ${escapeHtml(t("filterFailed"))}: <b>${failed}</b></div>
+                <div>Tokens: <b>${tokens.toLocaleString()}</b></div>
               </div>
               <span class="chart-val mono tabular">${escapeHtml(labelVal)}</span>
               <div class="chart-bar-wrap"><div class="chart-bar" style="height:${pct}%"></div></div>
@@ -764,7 +770,9 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
     }
   }
 
-  const successRate = stats.total_calls ? Math.round((100 * stats.success_count) / stats.total_calls) : 100;
+  const totalCalls = toFiniteNumber(stats.total_calls) ?? 0;
+  const successCount = toFiniteNumber(stats.success_count) ?? 0;
+  const successRate = totalCalls ? Math.round((100 * successCount) / totalCalls) : 100;
   if (primary) {
     const stepCount = primary.steps?.length || 0;
     const elapsed = formatDuration(primary.elapsed_ms);
@@ -804,12 +812,12 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
     }
   } else {
     if (titleEl) titleEl.textContent = phaseTitle(phase, "");
-    if (pctEl) pctEl.textContent = stats.total_calls ? `${successRate}%` : "";
+    if (pctEl) pctEl.textContent = totalCalls ? `${successRate}%` : "";
     if (subEl) subEl.textContent = lastHistory?.prompt_preview || t("orbIdleSub");
     if (progEl) {
       const tickCount = 14;
       progEl.innerHTML = `<div class="dot-progress">
-        <div class="dot-pill" style="width:${stats.total_calls ? Math.max(14, Math.round(successRate * 0.36)) : 14}%;background:${tone};"></div>
+        <div class="dot-pill" style="width:${totalCalls ? Math.max(14, Math.round(successRate * 0.36)) : 14}%;background:${tone};"></div>
         <div class="dot-ticks">${Array.from({ length: tickCount }, () => '<span class="dot-tick"></span>').join("")}</div>
       </div>`;
     }
@@ -817,7 +825,7 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
   }
 
   if (footEl) {
-    footEl.innerHTML = `<span>${escapeHtml(t("orbCallsFooter", { total: stats.total_calls, today: stats.today_calls }))}</span><span>${escapeHtml(t("orbDurationFooter", { avg: formatDuration(stats.avg_duration_ms) }))}</span>`;
+    footEl.innerHTML = `<span>${escapeHtml(t("orbCallsFooter", { total: totalCalls, today: toFiniteNumber(stats.today_calls) ?? 0 }))}</span><span>${escapeHtml(t("orbDurationFooter", { avg: formatDuration(stats.avg_duration_ms) }))}</span>`;
   }
 }
 
@@ -853,35 +861,41 @@ function renderOverview(): void {
 
   setHtmlIfChanged("overview-quota", JSON.stringify(quotaData), renderQuotaCard());
 
-  const successRate = stats.total_calls ? Math.round((100 * stats.success_count) / stats.total_calls) : 0;
-  const models = [...stats.by_model].sort((a, b) => b.calls - a.calls);
+  const todayCalls = toFiniteNumber(stats.today_calls) ?? 0;
+  const totalCalls = toFiniteNumber(stats.total_calls) ?? 0;
+  const successCount = toFiniteNumber(stats.success_count) ?? 0;
+  const failedCount = toFiniteNumber(stats.failed_count) ?? 0;
+  const cacheHitRateVal = toFiniteNumber(stats.cache_hit_rate) ?? 0;
+  const successRate = totalCalls ? Math.round((100 * successCount) / totalCalls) : 0;
+  const models = [...stats.by_model].sort((a, b) => (toFiniteNumber(b.calls) ?? 0) - (toFiniteNumber(a.calls) ?? 0));
   const top = models[0];
+  const topCalls = toFiniteNumber(top?.calls) ?? 0;
   const topModel = top?.model || defaults.default_model || "—";
 
   setHtmlIfChanged(
     "overview-kpis",
     JSON.stringify([
-      stats.today_calls,
-      stats.total_calls,
-      stats.failed_count,
+      todayCalls,
+      totalCalls,
+      failedCount,
       stats.total_tokens,
-      stats.cache_hit_rate,
+      cacheHitRateVal,
       stats.avg_duration_ms,
       stats.p95_duration_ms,
       topModel,
-      top?.calls || 0,
+      topCalls,
     ]),
     `<div class="kpi-grid">
       <article class="fg-shell fg-lift kpi-card">
         <div class="kpi-head"><h2>${escapeHtml(t("kpiCalls"))}</h2><span class="kpi-icon">${ICONS.bolt}</span></div>
-        <div class="kpi-value tabular">${stats.today_calls} <span class="subtle" style="font-size:14px;font-weight:500;">/ ${stats.total_calls}</span></div>
-        <div class="kpi-foot">${escapeHtml(stats.total_calls ? t("kpiSuccess", { rate: successRate, failed: stats.failed_count }) : t("kpiNoCalls"))}</div>
+        <div class="kpi-value tabular">${todayCalls} <span class="subtle" style="font-size:14px;font-weight:500;">/ ${totalCalls}</span></div>
+        <div class="kpi-foot">${escapeHtml(totalCalls ? t("kpiSuccess", { rate: successRate, failed: failedCount }) : t("kpiNoCalls"))}</div>
       </article>
       <article class="fg-shell fg-lift kpi-card">
         <div class="kpi-head"><h2>${escapeHtml(t("kpiTokens"))}</h2><span class="kpi-icon">${ICONS.chip}</span></div>
         <div class="kpi-value tabular">${formatTokens(stats.total_tokens)}</div>
         ${renderTokenVial(stats)}
-        <div class="kpi-foot">${escapeHtml(t("kpiCacheHit", { rate: stats.cache_hit_rate.toFixed(0) }))}</div>
+        <div class="kpi-foot">${escapeHtml(t("kpiCacheHit", { rate: cacheHitRateVal.toFixed(0) }))}</div>
       </article>
       <article class="fg-shell fg-lift kpi-card">
         <div class="kpi-head"><h2>${escapeHtml(t("kpiLatency"))}</h2><span class="kpi-icon">${ICONS.clock}</span></div>
@@ -891,7 +905,7 @@ function renderOverview(): void {
       <article class="fg-shell fg-lift kpi-card">
         <div class="kpi-head"><h2>${escapeHtml(t("kpiTopModel"))}</h2><span class="kpi-icon">${ICONS.spark}</span></div>
         <div class="kpi-value kpi-model mono">${escapeHtml(topModel)}</div>
-        <div class="kpi-foot">${escapeHtml(top ? t("kpiTopCalls", { n: top.calls }) : "—")}</div>
+        <div class="kpi-foot">${escapeHtml(top ? t("kpiTopCalls", { n: topCalls }) : "—")}</div>
       </article>
     </div>`,
   );
@@ -902,7 +916,7 @@ function renderOverview(): void {
     renderChart(stats.daily_7d || []),
   );
 
-  const maxCalls = Math.max(1, ...models.map((m) => m.calls));
+  const maxCalls = Math.max(1, ...models.map((m) => toFiniteNumber(m.calls) ?? 0));
   setHtmlIfChanged(
     "overview-models",
     JSON.stringify(models),
@@ -914,19 +928,20 @@ function renderOverview(): void {
       ${
         models.length
           ? models
-              .map(
-                (m) => `
+              .map((m) => {
+                const mCalls = toFiniteNumber(m.calls) ?? 0;
+                return `
         <div class="model-row">
           <div class="call-head">
             ${renderModelBadge(m.model)}
-            <span class="mono tabular muted" style="font-size:11.5px;">${m.calls} · ${formatTokens(m.total_tokens)}</span>
+            <span class="mono tabular muted" style="font-size:11.5px;">${mCalls} · ${formatTokens(m.total_tokens)}</span>
           </div>
-          <div class="bar-track"><div class="bar-fill" style="width:${(100 * m.calls) / maxCalls}%"></div></div>
+          <div class="bar-track"><div class="bar-fill" style="width:${(100 * mCalls) / maxCalls}%"></div></div>
           <div class="controls">${Object.entries(m.efforts)
             .map(([eff, cnt]) => renderEffortPips(eff, cnt))
             .join("")}</div>
-        </div>`,
-              )
+        </div>`;
+              })
               .join("")
           : `<p class="notice">${escapeHtml(t("noModelUsage"))}</p>`
       }

@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="orbit-top" x1="22" y1="46" x2="102" y2="38" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+    <linearGradient id="orbit-bottom" x1="106" y1="82" x2="26" y2="90" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10B981"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+  </defs>
+  <!-- Top orbital arc -->
+  <path d="M25 46 A44 44 0 0 1 99 38" stroke="url(#orbit-top)" stroke-width="7" stroke-linecap="round"/>
+  <!-- Bottom orbital arc -->
+  <path d="M103 82 A44 44 0 0 1 29 90" stroke="url(#orbit-bottom)" stroke-width="7" stroke-linecap="round"/>
+  <!-- Endpoint nodes -->
+  <circle cx="25" cy="46" r="6" fill="#6366F1"/>
+  <circle cx="103" cy="82" r="6" fill="#10B981"/>
+  <!-- Codex terminal prompt (>_) -->
+  <path d="M43 52 L57 64 L43 76" stroke="#0EA5E9" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M62 76 H82" stroke="#6366F1" stroke-width="7" stroke-linecap="round"/>
+  <!-- Antigravity orchestration spark -->
+  <path d="M79 39 L81.8 46.2 L89 49 L81.8 51.8 L79 59 L76.2 51.8 L69 49 L76.2 46.2 Z" fill="#10B981"/>
+</svg>

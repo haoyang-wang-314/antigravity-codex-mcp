@@ -1,4 +1,4 @@
-"""Thread-safe active call tracker and cached local JSONL telemetry store."""
+"""Thread-safe and process-safe local JSONL telemetry store with secret redaction."""
 
 from __future__ import annotations
 
@@ -7,10 +7,43 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Any
 import uuid
+
+from codex_mcp._platform import atomic_write_text, file_lock, resolve_default_data_dir, safe_is_file
+
+
+_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
+        "[REDACTED PRIVATE KEY]",
+    ),
+    (re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{12,}\b"), "[REDACTED]"),
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b"), "[REDACTED]"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "[REDACTED]"),
+    (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16,}\b"), "[REDACTED]"),
+    (re.compile(r"(?i)(\bBearer\s+)[A-Za-z0-9._\-+/=]{12,}"), r"\1[REDACTED]"),
+    (re.compile(r"(https?://[^:\s/@]+:)([^@\s/]+)(@)"), r"\1[REDACTED]\3"),
+    (
+        re.compile(
+            r"""(?i)\b([A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_KEY|AUTH_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|PRIVATE_KEY|PASSWORD|PASSWD|SECRET|TOKEN))\s*([=:])\s*(['"]?)([^\s'"`]{6,})\3"""
+        ),
+        r"\1\2\3[REDACTED]\3",
+    ),
+)
+
+
+def redact_secrets(text: str | None) -> str:
+    """Redact common API keys, tokens, credentials, and secret assignments from text."""
+    if not text:
+        return ""
+    result = text
+    for pattern, replacement in _SECRET_PATTERNS:
+        result = pattern.sub(replacement, result)
+    return result
 
 
 def _normalize_token_usage(raw: dict[str, Any] | None) -> dict[str, int] | None:
@@ -31,16 +64,23 @@ def _normalize_token_usage(raw: dict[str, Any] | None) -> dict[str, int] | None:
 
 
 class TelemetryStore:
-    """Thread-safe active call tracker and persistent local JSONL call history store."""
+    """Thread-safe and process-safe active call tracker and persistent local JSONL call history store."""
 
     MAX_RECORDS = 2000
     TRIM_THRESHOLD = 2200
 
-    def __init__(self, path: Path | None = None) -> None:
+    def __init__(self, path: Path | None = None, *, data_dir: Path | str | None = None) -> None:
         env_path = os.environ.get("CODEX_TELEMETRY_FILE", "").strip()
-        self.path = path or (
-            Path(env_path) if env_path else (Path.home() / ".gemini" / "config" / "codex-mcp-telemetry.jsonl")
-        )
+        if path is not None:
+            resolved_path = Path(path)
+        elif env_path:
+            resolved_path = Path(env_path).expanduser()
+        else:
+            resolved_path = resolve_default_data_dir(data_dir) / "codex-mcp-telemetry.jsonl"
+
+        self.path = resolved_path
+        self.data_dir = self.path.parent
+        self._lock_path = self.path.with_name(f"{self.path.name}.lock")
         self._lock = threading.Lock()
         self._active: dict[str, dict[str, Any]] = {}
         self._cached_sig: tuple[int, int] | None = None
@@ -72,7 +112,7 @@ class TelemetryStore:
             "sandbox": sandbox,
             "cwd": cwd,
             "thread_id": thread_id,
-            "prompt_preview": (prompt or "")[:240],
+            "prompt_preview": redact_secrets(prompt or "")[:240],
             "progress_note": "initializing",
             "steps": [],
         }
@@ -87,19 +127,24 @@ class TelemetryStore:
                 return
             for k, v in fields.items():
                 if v is not None:
-                    entry[k] = v
+                    entry[k] = redact_secrets(v) if k == "progress_note" and isinstance(v, str) else v
 
     def record_step(self, call_id: str, kind: str, label: str) -> None:
+        safe_label = redact_secrets(label)
         with self._lock:
             entry = self._active.get(call_id)
             if entry is None:
                 return
             steps: list[dict[str, str]] = entry["steps"]
             steps.append(
-                {"ts": datetime.now().astimezone().isoformat(timespec="seconds"), "kind": kind, "label": label}
+                {
+                    "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
+                    "kind": kind,
+                    "label": safe_label,
+                }
             )
             del steps[:-12]
-            entry["progress_note"] = label
+            entry["progress_note"] = safe_label
 
     def finish_call(
         self,
@@ -136,11 +181,11 @@ class TelemetryStore:
                 "duration_ms": int(duration_ms),
                 "token_usage": token_usage,
                 "prompt_preview": active.get("prompt_preview") or "",
-                "summary_preview": (summary_preview or "")[:600],
+                "summary_preview": redact_secrets(summary_preview or "")[:600],
                 "steps": [dict(step) for step in (active.get("steps") or [])[-8:]],
                 "changed_files": list(changed_files or []),
-                "diff_stat": (diff_stat or "")[:1500],
-                "error": error,
+                "diff_stat": redact_secrets(diff_stat or "")[:1500],
+                "error": redact_secrets(error)[:2000] if error else None,
             }
             self._append_record_locked(record)
         return record
@@ -152,12 +197,18 @@ class TelemetryStore:
     def _append_record_locked(self, record: dict[str, Any]) -> None:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            with self.path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-            lines = self.path.read_text(encoding="utf-8", errors="ignore").splitlines()
-            if len(lines) > self.TRIM_THRESHOLD:
-                trimmed = lines[-self.MAX_RECORDS :]
-                self.path.write_text("\n".join(trimmed) + "\n", encoding="utf-8")
+            with file_lock(self._lock_path):
+                with self.path.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+                if os.name == "posix":
+                    try:
+                        os.chmod(self.path, 0o600)
+                    except OSError:
+                        pass
+                lines = self.path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                if len(lines) > self.TRIM_THRESHOLD:
+                    trimmed = lines[-self.MAX_RECORDS :]
+                    atomic_write_text(self.path, "\n".join(trimmed) + "\n", private=True)
             self._invalidate_cache_locked()
         except OSError:
             pass
@@ -307,10 +358,11 @@ class TelemetryStore:
 
     def clear(self) -> dict[str, Any]:
         with self._lock:
-            if self.path.is_file():
-                try:
-                    self.path.write_text("", encoding="utf-8")
-                except OSError:
-                    pass
+            try:
+                with file_lock(self._lock_path):
+                    if safe_is_file(self.path):
+                        atomic_write_text(self.path, "", private=True)
+            except OSError:
+                pass
             self._invalidate_cache_locked()
         return {"cleared": True}

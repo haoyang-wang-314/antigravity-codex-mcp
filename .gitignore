@@ -1,17 +1,26 @@
-# Node dependencies for building UI (prebuilt ui/dist/*.html is tracked)
+# Node dependencies for building UI (prebuilt src/codex_mcp/ui_dist/*.html is tracked)
 ui/node_modules/
 
-# Python caches & virtualenvs
+# Python caches, build artifacts & virtualenvs
 __pycache__/
 *.py[cod]
 *$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
 .venv/
 venv/
+.uv-cache/
 .pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 
-# Local telemetry & runtime logs
+# Local telemetry, quota cache & runtime logs
 *.jsonl
 *.log
+codex-mcp-quota-cache.json
 
 # OS files
 .DS_Store

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import atexit
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime
 import json
@@ -12,7 +12,6 @@ import os
 from pathlib import Path
 from queue import Empty, Queue
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -22,7 +21,16 @@ from typing import Any
 import uuid
 
 from codex_mcp.__version__ import __version__
-from codex_mcp.discovery import find_codex_exe, read_codex_defaults
+from codex_mcp._platform import (
+    atomic_write_text,
+    inspect_ui_bundles,
+    popen_kwargs,
+    safe_home,
+    safe_is_dir,
+    safe_is_file,
+    terminate_process_tree,
+)
+from codex_mcp.discovery import find_codex_exe, read_codex_defaults, resolve_launch_command
 from codex_mcp.git_audit import compute_git_delta, get_git_status_map
 from codex_mcp.telemetry import TelemetryStore, _normalize_token_usage
 
@@ -38,7 +46,59 @@ _ITEM_LABELS = {
     "plan": "plan",
 }
 
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+MAX_JOBS = 200
+MAX_CONCURRENT_ASYNC_TASKS = 8
+MAX_RPC_LINE_BYTES = 16 * 1024 * 1024
+
+_SAFE_ENV_ALLOWLIST = frozenset(
+    {
+        "CODEX_HOME",
+        "CODEX_BIN",
+        "CODEX_ALLOW_API_KEY",
+        "CODEX_DEFAULT_TIMEOUT_SEC",
+        "CODEX_ALLOWED_ROOTS",
+        "CODEX_MCP_DATA_DIR",
+        "CODEX_TELEMETRY_FILE",
+        "CODEX_MCP_UI_DIR",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_STATE_HOME",
+        "XDG_RUNTIME_DIR",
+    }
+)
+_EXACT_SECRET_ENV_KEYS = frozenset(
+    {
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "NPM_TOKEN",
+        "PYPI_TOKEN",
+        "DATABASE_URL",
+        "DOCKER_PASSWORD",
+        "DOCKER_TOKEN",
+        "SLACK_TOKEN",
+        "DISCORD_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "AZURE_CLIENT_SECRET",
+        "HF_TOKEN",
+        "HUGGING_FACE_HUB_TOKEN",
+        "PGPASSWORD",
+        "MYSQL_PWD",
+    }
+)
+_SECRET_ENV_SUFFIXES = (
+    "_SECRET",
+    "_SECRET_KEY",
+    "_TOKEN",
+    "_API_KEY",
+    "_PASSWORD",
+    "_PRIVATE_KEY",
+    "_ACCESS_KEY",
+    "_CREDENTIAL",
+    "_CREDENTIALS",
+)
 
 
 def _resolve_timeout(explicit: float | None, fallback: float) -> float:
@@ -55,6 +115,97 @@ def _resolve_timeout(explicit: float | None, fallback: float) -> float:
     return fallback
 
 
+def _normalize_sandbox(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip().lower().replace("_", "-")
+    if cleaned in {"read-only", "readonly"}:
+        return "read-only"
+    if cleaned in {"workspace-write", "workspacewrite"}:
+        return "workspace-write"
+    if cleaned in {"danger-full-access", "dangerfullaccess"}:
+        return "danger-full-access"
+    return cleaned or None
+
+
+def _norm_path_for_cmp(path_str: str) -> str:
+    try:
+        resolved = str(Path(path_str).expanduser().resolve())
+    except OSError:
+        resolved = os.path.abspath(path_str)
+    return os.path.normcase(resolved) if sys.platform == "win32" else resolved
+
+
+_WRAPPER_ENV_KEYS = frozenset(
+    {
+        "UV_RUN_RECURSION_DEPTH",
+        "VIRTUAL_ENV",
+    }
+)
+_PACKAGE_SRC_DIR = _norm_path_for_cmp(str(Path(__file__).resolve().parents[1]))
+
+
+def _sanitize_pythonpath(value: str) -> str | None:
+    kept: list[str] = []
+    for entry in value.split(os.pathsep):
+        cleaned = entry.strip()
+        if not cleaned:
+            continue
+        if _norm_path_for_cmp(cleaned) == _PACKAGE_SRC_DIR:
+            continue
+        kept.append(cleaned)
+    return os.pathsep.join(kept) if kept else None
+
+
+def _is_secret_env_key(key: str, *, allow_api_key: bool) -> bool:
+    upper = key.upper()
+    if upper in {"OPENAI_API_KEY", "CODEX_API_KEY"}:
+        return not allow_api_key
+    if upper in _SAFE_ENV_ALLOWLIST:
+        return False
+    if upper.startswith("AWS_") or upper in _EXACT_SECRET_ENV_KEYS:
+        return True
+    return upper.endswith(_SECRET_ENV_SUFFIXES)
+
+
+def _allowed_roots_from_env() -> list[Path]:
+    raw = os.environ.get("CODEX_ALLOWED_ROOTS", "").strip()
+    if not raw:
+        return []
+    roots: list[Path] = []
+    for part in raw.split(os.pathsep):
+        cleaned = part.strip()
+        if not cleaned:
+            continue
+        try:
+            roots.append(Path(cleaned).expanduser().resolve())
+        except OSError as exc:
+            raise ValueError(f"Invalid entry in CODEX_ALLOWED_ROOTS '{cleaned}': {exc}") from exc
+    return roots
+
+
+def _normalize_and_validate_cwd(cwd: str) -> str:
+    try:
+        resolved = Path(cwd).expanduser().resolve()
+    except OSError as exc:
+        raise ValueError(f"Invalid working directory '{cwd}': {exc}") from exc
+    if not safe_is_dir(resolved):
+        raise ValueError(f"Working directory does not exist: {cwd}")
+
+    allowed_roots = _allowed_roots_from_env()
+    if allowed_roots:
+        for root in allowed_roots:
+            try:
+                if resolved.is_relative_to(root):
+                    break
+            except ValueError:
+                continue
+        else:
+            raise ValueError(f"Working directory '{resolved}' is outside CODEX_ALLOWED_ROOTS.")
+
+    return str(resolved)
+
+
 class _PendingRequest:
     def __init__(self) -> None:
         self.event = threading.Event()
@@ -64,7 +215,7 @@ class _PendingRequest:
 class CodexAppServerClient:
     """Thread-safe persistent wrapper around official `codex app-server --stdio`."""
 
-    def __init__(self, codex_exe: str | None = None) -> None:
+    def __init__(self, codex_exe: str | None = None, *, data_dir: Path | str | None = None) -> None:
         self._explicit_exe = codex_exe
         self._resolved_exe: str | None = None
         self._proc: subprocess.Popen[str] | None = None
@@ -85,34 +236,41 @@ class CodexAppServerClient:
         self._ask_cwd: str | None = None
         self._quota_cache: tuple[float, dict[str, Any]] | None = None
         self._quota_refreshing = False
-        self.telemetry = TelemetryStore()
-        self._quota_cache_path = self.telemetry.path.parent / "codex-mcp-quota-cache.json"
+        self.telemetry = TelemetryStore(data_dir=data_dir)
+        self._quota_cache_path = self.telemetry.data_dir / "codex-mcp-quota-cache.json"
         self._load_quota_disk_cache()
         atexit.register(self.shutdown)
 
     @property
     def codex_exe(self) -> str:
-        if not self._resolved_exe or not os.path.isfile(self._resolved_exe):
+        if not self._resolved_exe or not safe_is_file(self._resolved_exe):
             self._resolved_exe = find_codex_exe(self._explicit_exe)
         return self._resolved_exe
 
     def _get_ask_cwd(self) -> str:
-        if self._ask_cwd and os.path.isdir(self._ask_cwd):
+        if self._ask_cwd and safe_is_dir(self._ask_cwd):
             return self._ask_cwd
-        self._ask_cwd = tempfile.mkdtemp(prefix="codex-mcp-ask-")
+        self._ask_cwd = str(Path(tempfile.mkdtemp(prefix="codex-mcp-ask-")).resolve())
         return self._ask_cwd
 
     def _allow_api_key(self) -> bool:
         return os.environ.get("CODEX_ALLOW_API_KEY", "").strip().lower() in {"1", "true", "yes"}
 
     def _build_env(self) -> dict[str, str]:
-        if self._allow_api_key():
-            return dict(os.environ)
-        return {
-            k: v
-            for k, v in os.environ.items()
-            if k.upper() not in {"OPENAI_API_KEY", "CODEX_API_KEY"}
-        }
+        allow_api_key = self._allow_api_key()
+        env: dict[str, str] = {}
+        for k, v in os.environ.items():
+            upper = k.upper()
+            if upper in _WRAPPER_ENV_KEYS or _is_secret_env_key(k, allow_api_key=allow_api_key):
+                continue
+            if upper == "PYTHONPATH":
+                cleaned = _sanitize_pythonpath(v)
+                if cleaned is None:
+                    continue
+                env[k] = cleaned
+                continue
+            env[k] = v
+        return env
 
     def _send_json(self, payload: dict[str, Any]) -> None:
         line = json.dumps(payload, ensure_ascii=True)
@@ -143,7 +301,17 @@ class CodexAppServerClient:
     def _reader_loop(self, proc: subprocess.Popen[str], stderr_thread: threading.Thread) -> None:
         try:
             assert proc.stdout is not None
-            for raw_line in proc.stdout:
+            while True:
+                raw_line = proc.stdout.readline(MAX_RPC_LINE_BYTES + 1)
+                if not raw_line:
+                    break
+                if len(raw_line) > MAX_RPC_LINE_BYTES and not raw_line.endswith("\n"):
+                    # Drain oversized frame without buffering unbounded memory
+                    while True:
+                        chunk = proc.stdout.readline(65536)
+                        if not chunk or chunk.endswith("\n"):
+                            break
+                    continue
                 if self._proc is not proc:
                     break
                 raw_line = raw_line.strip()
@@ -234,11 +402,15 @@ class CodexAppServerClient:
         self._user_agent = None
         self._account = {}
         exe = self.codex_exe
+        cmd = [*resolve_launch_command(exe), "app-server", "--stdio"]
         env = self._build_env()
+        proc_cwd = str(safe_home())
+        if not safe_is_dir(proc_cwd):
+            proc_cwd = tempfile.gettempdir()
         try:
             proc = subprocess.Popen(
-                [exe, "app-server", "--stdio"],
-                cwd=str(Path.home()),
+                cmd,
+                cwd=proc_cwd,
                 env=env,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -246,6 +418,7 @@ class CodexAppServerClient:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                **popen_kwargs(),
             )
         except OSError as exc:
             raise self._app_server_error(f"Could not start Codex app-server: {exc}") from exc
@@ -283,15 +456,7 @@ class CodexAppServerClient:
         if proc is None:
             return
         try:
-            if proc.poll() is None:
-                proc.terminate()
-                proc.wait(timeout=5)
-        except (OSError, subprocess.SubprocessError):
-            try:
-                proc.kill()
-                proc.wait(timeout=2)
-            except (OSError, subprocess.SubprocessError):
-                pass
+            terminate_process_tree(proc, timeout=5.0)
         finally:
             if self._stderr_thread is not None:
                 self._stderr_thread.join(timeout=0.5)
@@ -310,7 +475,7 @@ class CodexAppServerClient:
             self._terminate_proc_locked()
             with self._state_lock:
                 self._clear_threads_locked()
-        if self._ask_cwd and os.path.isdir(self._ask_cwd):
+        if self._ask_cwd and safe_is_dir(self._ask_cwd):
             shutil.rmtree(self._ask_cwd, ignore_errors=True)
             self._ask_cwd = None
 
@@ -361,6 +526,7 @@ class CodexAppServerClient:
     def run_doctor(self) -> dict[str, Any]:
         defaults = read_codex_defaults()
         allow_api_key = self._allow_api_key()
+        bundles = inspect_ui_bundles()
         report: dict[str, Any] = {
             "ok": False,
             "server_version": __version__,
@@ -369,6 +535,7 @@ class CodexAppServerClient:
             "official_binary": True,
             "external_proxy": False,
             "telemetry_storage": "local_jsonl",
+            "data_dir": str(self.telemetry.data_dir),
             "auth_mode": "api_key" if allow_api_key else "chatgpt_official",
             "codex_exe": None,
             "user_agent": None,
@@ -376,26 +543,15 @@ class CodexAppServerClient:
             "configured_default_model": defaults.get("default_model"),
             "configured_default_reasoning_effort": defaults.get("default_reasoning_effort"),
             "model_count": 0,
-            "ui_bundles": {},
+            "ui_bundles": bundles,
         }
-        errors = []
+        errors: list[str] = []
         if sys.version_info < (3, 11):
             errors.append("Python 3.11 or newer is required.")
 
-        for name in ("sidebar", "dashboard"):
-            path = _PROJECT_ROOT / "ui" / "dist" / f"{name}.html"
-            exists = False
-            size = 0
-            try:
-                info = path.stat()
-                exists = stat.S_ISREG(info.st_mode)
-                if exists:
-                    size = info.st_size
-            except OSError:
-                pass
-            report["ui_bundles"][name] = {"path": str(path), "exists": exists, "size_bytes": size}
-            if not size:
-                errors.append(f"UI bundle is missing or empty: {path}")
+        for info in bundles.values():
+            if not info.get("size_bytes"):
+                errors.append(f"UI bundle is missing or empty: {info['path']}")
 
         try:
             report["codex_exe"] = self.codex_exe
@@ -443,6 +599,28 @@ class CodexAppServerClient:
         for thread_id in self._thread_locks.keys() - self._thread_lock_users.keys():
             del self._thread_locks[thread_id]
 
+    @staticmethod
+    def _validate_thread_binding(
+        *,
+        thread_id: str,
+        recorded_sandbox: str | None,
+        recorded_cwd: str | None,
+        requested_sandbox: str,
+        requested_cwd: str,
+    ) -> None:
+        norm_requested_sandbox = _normalize_sandbox(requested_sandbox)
+        norm_recorded_sandbox = _normalize_sandbox(recorded_sandbox)
+        if norm_recorded_sandbox is None or norm_recorded_sandbox != norm_requested_sandbox:
+            raise ValueError(
+                f"Cannot resume thread '{thread_id}': sandbox mismatch "
+                f"(thread={norm_recorded_sandbox!r}, requested={norm_requested_sandbox!r})."
+            )
+        if not recorded_cwd or _norm_path_for_cmp(recorded_cwd) != _norm_path_for_cmp(requested_cwd):
+            raise ValueError(
+                f"Cannot resume thread '{thread_id}': cwd mismatch "
+                f"(thread={recorded_cwd!r}, requested={requested_cwd!r})."
+            )
+
     def _start_or_resume_thread(
         self,
         *,
@@ -452,35 +630,56 @@ class CodexAppServerClient:
         reasoning_effort: str | None,
         thread_id: str | None,
     ) -> tuple[str, dict[str, Any]]:
+        norm_sandbox = _normalize_sandbox(sandbox) or sandbox
         if thread_id:
             with self._state_lock:
                 tracked = self._threads.get(thread_id)
             if tracked is not None:
+                self._validate_thread_binding(
+                    thread_id=thread_id,
+                    recorded_sandbox=tracked.get("sandbox"),
+                    recorded_cwd=tracked.get("cwd"),
+                    requested_sandbox=norm_sandbox,
+                    requested_cwd=cwd,
+                )
                 return thread_id, dict(tracked)
+
             try:
                 resumed = self._request("thread/resume", {"threadId": thread_id}, timeout_sec=15.0)
-                meta = {
-                    "thread_id": thread_id,
-                    "model": resumed.get("model"),
-                    "reasoning_effort": resumed.get("reasoningEffort"),
-                    "model_provider": resumed.get("modelProvider"),
-                    "sandbox": (resumed.get("sandbox") or {}).get("type") or sandbox,
-                    "cwd": resumed.get("cwd") or cwd,
-                    "created_at": time.time(),
-                    "last_used": time.time(),
-                    "turn_count": 0,
-                }
-                with self._state_lock:
-                    self._threads[thread_id] = meta
-                return thread_id, dict(meta)
             except RuntimeError as exc:
                 raise RuntimeError(
                     f"Thread '{thread_id}' is not active or could not be resumed: {exc}"
                 ) from exc
 
+            raw_sb = resumed.get("sandbox")
+            resumed_sandbox = _normalize_sandbox(raw_sb.get("type") if isinstance(raw_sb, dict) else raw_sb)
+            resumed_cwd = resumed.get("cwd")
+            self._validate_thread_binding(
+                thread_id=thread_id,
+                recorded_sandbox=resumed_sandbox,
+                recorded_cwd=resumed_cwd,
+                requested_sandbox=norm_sandbox,
+                requested_cwd=cwd,
+            )
+
+            meta = {
+                "thread_id": thread_id,
+                "model": resumed.get("model"),
+                "reasoning_effort": resumed.get("reasoningEffort"),
+                "model_provider": resumed.get("modelProvider"),
+                "sandbox": resumed_sandbox,
+                "cwd": str(Path(resumed_cwd).expanduser().resolve()) if resumed_cwd else cwd,
+                "created_at": time.time(),
+                "last_used": time.time(),
+                "turn_count": 0,
+            }
+            with self._state_lock:
+                self._threads[thread_id] = meta
+            return thread_id, dict(meta)
+
         params: dict[str, Any] = {
             "cwd": cwd,
-            "sandbox": sandbox,
+            "sandbox": norm_sandbox,
             "approvalPolicy": "never",
             "ephemeral": False,
         }
@@ -494,13 +693,17 @@ class CodexAppServerClient:
         if not new_tid:
             raise RuntimeError("Codex thread/start did not return a thread id.")
 
+        raw_sb = started.get("sandbox")
+        started_sandbox = _normalize_sandbox(raw_sb.get("type") if isinstance(raw_sb, dict) else raw_sb) or norm_sandbox
+        started_cwd = started.get("cwd") or cwd
+
         meta = {
             "thread_id": new_tid,
             "model": started.get("model"),
             "reasoning_effort": started.get("reasoningEffort"),
             "model_provider": started.get("modelProvider"),
-            "sandbox": (started.get("sandbox") or {}).get("type") or sandbox,
-            "cwd": started.get("cwd") or cwd,
+            "sandbox": started_sandbox,
+            "cwd": started_cwd,
             "created_at": time.time(),
             "last_used": time.time(),
             "turn_count": 0,
@@ -521,9 +724,12 @@ class CodexAppServerClient:
         timeout_sec: float = 180.0,
         progress_cb: Any = None,
         milestone_cb: Any = None,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
-        if not os.path.isdir(cwd):
+        if not safe_is_dir(cwd):
             raise ValueError(f"Working directory does not exist: {cwd}")
+        if cancel_check and cancel_check():
+            raise RuntimeError("Task was cancelled before starting.")
 
         self.ensure_started()
         t0 = time.monotonic()
@@ -537,7 +743,18 @@ class CodexAppServerClient:
 
         with self._thread_turn_lock(tid if not thread_id else None):
             return self._run_turn(
-                tid, meta, prompt, cwd, sandbox, model, reasoning_effort, timeout_sec, t0, progress_cb, milestone_cb
+                tid,
+                meta,
+                prompt,
+                cwd,
+                sandbox,
+                model,
+                reasoning_effort,
+                timeout_sec,
+                t0,
+                progress_cb,
+                milestone_cb,
+                cancel_check=cancel_check,
             )
 
     def _run_turn(
@@ -553,6 +770,7 @@ class CodexAppServerClient:
         t0: float,
         progress_cb: Any,
         milestone_cb: Any,
+        cancel_check: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         effective_model = model or meta.get("model")
         effective_effort = reasoning_effort or meta.get("reasoning_effort")
@@ -567,6 +785,9 @@ class CodexAppServerClient:
         try:
             if progress_cb:
                 progress_cb(tid, None, effective_model, effective_effort, "inProgress", "thread ready")
+            if cancel_check and cancel_check():
+                raise RuntimeError("Task was cancelled before turn start.")
+
             turn_params: dict[str, Any] = {
                 "threadId": tid,
                 "input": [{"type": "text", "text": prompt}],
@@ -580,6 +801,9 @@ class CodexAppServerClient:
             turn_id = (turn_res.get("turn") or {}).get("id")
             if progress_cb:
                 progress_cb(tid, turn_id, effective_model, effective_effort, "inProgress", "running")
+            if cancel_check and cancel_check():
+                self._try_interrupt(tid, turn_id)
+                raise RuntimeError("Task was cancelled.")
 
             final_messages: list[str] = []
             all_messages: list[str] = []
@@ -590,6 +814,10 @@ class CodexAppServerClient:
             last_step = "running"
 
             while True:
+                if cancel_check and cancel_check():
+                    self._try_interrupt(tid, turn_id)
+                    raise RuntimeError("Task was cancelled.")
+
                 now = time.monotonic()
                 idle_remaining = (last_activity + idle_timeout) - now
                 hard_remaining = (turn_started + hard_cap) - now
@@ -602,9 +830,16 @@ class CodexAppServerClient:
                         else f"Codex turn timed out after {idle_timeout:.0f}s without progress"
                     )
                     raise RuntimeError(f"{reason} (thread_id={tid}, last_step={last_step}).")
+
+                wait_slice = min(remaining, 0.25) if cancel_check else remaining
                 try:
-                    event = event_queue.get(timeout=remaining)
+                    event = event_queue.get(timeout=wait_slice)
                 except Empty:
+                    if cancel_check and cancel_check():
+                        self._try_interrupt(tid, turn_id)
+                        raise RuntimeError("Task was cancelled.") from None
+                    if cancel_check and wait_slice < remaining:
+                        continue
                     self._try_interrupt(tid, turn_id)
                     now = time.monotonic()
                     reason = (
@@ -675,7 +910,7 @@ class CodexAppServerClient:
                         "turn_id": turn.get("id") or turn_id,
                         "model": effective_model,
                         "reasoning_effort": effective_effort,
-                        "sandbox": meta.get("sandbox") or sandbox,
+                        "sandbox": _normalize_sandbox(meta.get("sandbox")) or sandbox,
                         "cwd": cwd,
                         "duration_ms": int((time.monotonic() - t0) * 1000),
                         "token_usage": token_usage,
@@ -705,7 +940,7 @@ class CodexAppServerClient:
         timeout_sec: float | None = None,
     ) -> dict[str, Any]:
         effective_timeout = _resolve_timeout(timeout_sec, 600.0)
-        target_cwd = cwd or self._get_ask_cwd()
+        target_cwd = _normalize_and_validate_cwd(cwd) if cwd else self._get_ask_cwd()
         defaults = read_codex_defaults()
         call_id = self.telemetry.start_call(
             tool="codex_ask",
@@ -770,9 +1005,11 @@ class CodexAppServerClient:
         milestone_cb: Any = None,
         _telemetry_tool: str = "codex_run_task",
         _job_id: str | None = None,
+        _cancel_check: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         if sandbox not in {"read-only", "workspace-write"}:
             raise ValueError("sandbox must be 'read-only' or 'workspace-write'.")
+        normalized_cwd = _normalize_and_validate_cwd(cwd)
         effective_timeout = _resolve_timeout(timeout_sec, 900.0)
 
         defaults = read_codex_defaults()
@@ -781,7 +1018,7 @@ class CodexAppServerClient:
             model=model or defaults.get("default_model"),
             reasoning_effort=reasoning_effort or defaults.get("default_reasoning_effort"),
             sandbox=sandbox,
-            cwd=cwd,
+            cwd=normalized_cwd,
             prompt=prompt,
             thread_id=thread_id,
             job_id=_job_id,
@@ -800,10 +1037,10 @@ class CodexAppServerClient:
 
         try:
             with self._thread_turn_lock(thread_id):
-                before_map = get_git_status_map(cwd)
+                before_map = get_git_status_map(normalized_cwd)
                 result = self._execute_turn(
                     prompt=prompt,
-                    cwd=cwd,
+                    cwd=normalized_cwd,
                     sandbox=sandbox,
                     model=model,
                     reasoning_effort=reasoning_effort,
@@ -811,8 +1048,9 @@ class CodexAppServerClient:
                     timeout_sec=effective_timeout,
                     progress_cb=_combined_progress,
                     milestone_cb=_combined_milestone,
+                    cancel_check=_cancel_check,
                 )
-                result.update(compute_git_delta(cwd, before_map))
+                result.update(compute_git_delta(normalized_cwd, before_map))
             self.telemetry.finish_call(
                 call_id,
                 status="completed",
@@ -829,13 +1067,28 @@ class CodexAppServerClient:
             )
             return result
         except Exception as exc:
+            status = "cancelled" if (_cancel_check and _cancel_check()) else "failed"
             self.telemetry.finish_call(
                 call_id,
-                status="failed",
+                status=status,
                 duration_ms=int((time.monotonic() - t0) * 1000),
                 error=str(exc),
             )
             raise
+
+    def _is_job_cancelled(self, job_id: str) -> bool:
+        with self._state_lock:
+            job = self._jobs.get(job_id)
+            return bool(job and (job.get("cancel_requested") or job.get("status") == "cancelled"))
+
+    def _evict_completed_jobs_locked(self) -> None:
+        if len(self._jobs) < MAX_JOBS:
+            return
+        for old_id in list(self._jobs.keys()):
+            if len(self._jobs) < MAX_JOBS:
+                break
+            if self._jobs[old_id].get("status") != "running":
+                self._jobs.pop(old_id, None)
 
     def start_task(
         self,
@@ -848,10 +1101,9 @@ class CodexAppServerClient:
         thread_id: str | None = None,
         timeout_sec: float | None = None,
     ) -> dict[str, Any]:
-        if not os.path.isdir(cwd):
-            raise ValueError(f"Working directory does not exist: {cwd}")
         if sandbox not in {"read-only", "workspace-write"}:
             raise ValueError("sandbox must be 'read-only' or 'workspace-write'.")
+        normalized_cwd = _normalize_and_validate_cwd(cwd)
         effective_timeout = _resolve_timeout(timeout_sec, 1800.0)
 
         defaults = read_codex_defaults()
@@ -862,7 +1114,8 @@ class CodexAppServerClient:
         job: dict[str, Any] = {
             "job_id": job_id,
             "status": "running",
-            "cwd": cwd,
+            "cancel_requested": False,
+            "cwd": normalized_cwd,
             "sandbox": sandbox,
             "model": expected_model,
             "reasoning_effort": expected_effort,
@@ -875,6 +1128,13 @@ class CodexAppServerClient:
             "error": None,
         }
         with self._state_lock:
+            active_count = sum(1 for existing in self._jobs.values() if existing.get("status") == "running")
+            if active_count >= MAX_CONCURRENT_ASYNC_TASKS:
+                raise RuntimeError(
+                    f"Too many concurrent background tasks (limit {MAX_CONCURRENT_ASYNC_TASKS}). "
+                    "Wait for an active task to finish or cancel one first."
+                )
+            self._evict_completed_jobs_locked()
             self._jobs[job_id] = job
 
         def _on_progress(tid: str, turn_id: str | None, m: str | None, e: str | None, st: str, note: str | None) -> None:
@@ -889,7 +1149,7 @@ class CodexAppServerClient:
                     j["model"] = m
                 if e:
                     j["reasoning_effort"] = e
-                if note:
+                if note and not j.get("cancel_requested"):
                     j["progress_note"] = note
 
         def _on_milestone(kind: str, label: str) -> None:
@@ -907,7 +1167,7 @@ class CodexAppServerClient:
             try:
                 res = self.run_task(
                     prompt=prompt,
-                    cwd=cwd,
+                    cwd=normalized_cwd,
                     model=model,
                     reasoning_effort=reasoning_effort,
                     sandbox=sandbox,
@@ -917,10 +1177,11 @@ class CodexAppServerClient:
                     milestone_cb=_on_milestone,
                     _telemetry_tool="codex_start_task",
                     _job_id=job_id,
+                    _cancel_check=lambda: self._is_job_cancelled(job_id),
                 )
                 with self._state_lock:
                     j = self._jobs.get(job_id)
-                    if j and j["status"] != "cancelled":
+                    if j and j["status"] != "cancelled" and not j.get("cancel_requested"):
                         j["status"] = "completed"
                         j["model"] = res.get("model")
                         j["reasoning_effort"] = res.get("reasoning_effort")
@@ -930,7 +1191,7 @@ class CodexAppServerClient:
             except Exception as exc:
                 with self._state_lock:
                     j = self._jobs.get(job_id)
-                    if j and j["status"] != "cancelled":
+                    if j and j["status"] != "cancelled" and not j.get("cancel_requested"):
                         j["status"] = "failed"
                         j["error"] = str(exc)
 
@@ -942,7 +1203,7 @@ class CodexAppServerClient:
             "reasoning_effort": expected_effort,
             "sandbox": sandbox,
             "thread_id": thread_id,
-            "cwd": cwd,
+            "cwd": normalized_cwd,
             "progress_note": "starting",
             "steps": [],
         }
@@ -954,6 +1215,7 @@ class CodexAppServerClient:
                 raise ValueError(f"Unknown job_id: {job_id}")
             snapshot = dict(job)
             snapshot["steps"] = [dict(s) for s in job.get("steps") or []]
+        snapshot.pop("cancel_requested", None)
         snapshot["elapsed_ms"] = int((time.monotonic() - snapshot.pop("started_at")) * 1000)
         return snapshot
 
@@ -966,6 +1228,8 @@ class CodexAppServerClient:
             turn_id = job.get("turn_id")
             if job["status"] == "running":
                 job["status"] = "cancelled"
+                job["cancel_requested"] = True
+                job["progress_note"] = "cancelled"
         if tid and turn_id:
             self._try_interrupt(tid, turn_id)
         return self.task_status(job_id)
@@ -1024,7 +1288,7 @@ class CodexAppServerClient:
 
     def _load_quota_disk_cache(self) -> None:
         try:
-            if not self._quota_cache_path.is_file():
+            if not safe_is_file(self._quota_cache_path):
                 return
             data = json.loads(self._quota_cache_path.read_text(encoding="utf-8"))
             if isinstance(data, dict) and data.get("available"):
@@ -1037,8 +1301,11 @@ class CodexAppServerClient:
         if not payload.get("available"):
             return
         try:
-            self._quota_cache_path.parent.mkdir(parents=True, exist_ok=True)
-            self._quota_cache_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            atomic_write_text(
+                self._quota_cache_path,
+                json.dumps(payload, ensure_ascii=False),
+                private=True,
+            )
         except OSError:
             pass
 
@@ -1119,7 +1386,6 @@ class CodexAppServerClient:
             age = now - cached[0]
             if age < 60.0:
                 return dict(cached[1])
-            # Stale-While-Revalidate: return cached immediately and refresh asynchronously
             if not refreshing:
                 with self._state_lock:
                     self._quota_refreshing = True

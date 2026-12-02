@@ -1,0 +1,22 @@
+{
+  "mcpServers": {
+    "codex": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--quiet",
+        "--no-progress",
+        "--no-project",
+        "--python",
+        ">=3.11",
+        "-m",
+        "codex_mcp",
+        "--data-dir",
+        "${PLUGIN_DATA}"
+      ],
+      "env": {
+        "PYTHONPATH": "${PLUGIN_ROOT}/src"
+      }
+    }
+  }
+}

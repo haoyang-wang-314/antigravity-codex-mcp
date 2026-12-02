@@ -10,7 +10,26 @@ import sys
 import tempfile
 
 
-SERVER_SCRIPT = Path(__file__).resolve().parents[1] / "run_server.py"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SRC_DIR = REPO_ROOT / "src"
+
+EXPECTED_TOOLS = [
+    "codex_list_models",
+    "codex_ask",
+    "codex_run_task",
+    "codex_start_task",
+    "codex_task_status",
+    "codex_cancel_task",
+    "codex_manage_threads",
+    "codex_open_monitor",
+    "codex_open_status",
+    "codex_get_telemetry",
+    "codex_clear_telemetry",
+    "codex_app_health",
+    "codex_app_quota",
+    "codex_app_models",
+    "codex_app_threads",
+]
 
 
 def send_rpc(proc: subprocess.Popen[bytes], req_id: int | None, method: str, params: dict) -> dict | None:
@@ -40,13 +59,14 @@ def parse_tool_payload(resp: dict) -> tuple[str, dict, dict]:
 
 
 def main() -> None:
-    with tempfile.TemporaryDirectory(prefix="codex-smoke-telemetry-") as tmp_dir:
-        telemetry_file = Path(tmp_dir) / "telemetry.jsonl"
+    with tempfile.TemporaryDirectory(prefix="codex-smoke-data-") as tmp_dir:
         env = dict(os.environ)
-        env["CODEX_TELEMETRY_FILE"] = str(telemetry_file)
+        existing_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{SRC_DIR}{os.pathsep}{existing_pp}" if existing_pp else str(SRC_DIR)
 
         proc = subprocess.Popen(
-            [sys.executable, str(SERVER_SCRIPT)],
+            [sys.executable, "-m", "codex_mcp", "--data-dir", tmp_dir],
+            cwd=str(REPO_ROOT),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -60,24 +80,35 @@ def main() -> None:
 
             list_resp = send_rpc(proc, 2, "tools/list", {})
             tools = [t["name"] for t in list_resp["result"]["tools"]]
-            assert len(tools) == 10, f"Expected 10 tools, got {tools}"
-            print("tools/list OK:", tools)
+            assert tools == EXPECTED_TOOLS, f"Expected {EXPECTED_TOOLS}, got {tools}"
+            print(f"tools/list OK ({len(tools)} tools):", tools)
 
             res_list = send_rpc(proc, 3, "resources/list", {})
             uris = [r["uri"] for r in res_list["result"]["resources"]]
-            assert uris == ["ui://codex/card.html", "ui://codex/dashboard.html"], uris
+            assert uris == ["ui://codex/sidebar.html", "ui://codex/dashboard.html"], uris
 
             for idx, uri in enumerate(uris, start=4):
                 res_read = send_rpc(proc, idx, "resources/read", {"uri": uri})
                 content = res_read["result"]["contents"][0]
                 assert content["mimeType"] == "text/html;profile=mcp-app"
-                assert "<script type=\"module\">" in content["text"]
+                assert '<script type="module">' in content["text"]
+                assert content["_meta"]["ui"]["csp"] == {
+                    "connectDomains": [],
+                    "resourceDomains": [],
+                    "frameDomains": [],
+                }
                 print(f"resources/read OK ({uri}): {len(content['text'])} chars")
 
             models_resp = send_rpc(proc, 6, "tools/call", {"name": "codex_list_models", "arguments": {}})
             m_header, m_data, _ = parse_tool_payload(models_resp)
             print("codex_list_models HEADER:", m_header)
-            assert any(m["id"] == "gpt-6.1-sol" for m in m_data["models"])
+            models = m_data["models"]
+            assert models, "Expected at least one available Codex model."
+            target_model = (
+                m_data.get("configured_default_model")
+                or next((m["id"] for m in models if m.get("is_cli_default")), None)
+                or models[0]["id"]
+            )
 
             ask_resp = send_rpc(
                 proc,
@@ -87,7 +118,7 @@ def main() -> None:
                     "name": "codex_ask",
                     "arguments": {
                         "prompt": "Reply with exactly: OK",
-                        "model": "gpt-6.1-sol",
+                        "model": target_model,
                         "reasoning_effort": "low",
                     },
                 },
@@ -95,8 +126,8 @@ def main() -> None:
             a_header, a_data, a_structured = parse_tool_payload(ask_resp)
             print("codex_ask HEADER:", a_header)
             print("codex_ask TEXT:", a_data["text"])
-            assert a_data["model"] == "gpt-6.1-sol"
-            assert a_structured["model"] == "gpt-6.1-sol"
+            assert a_data["model"] == target_model
+            assert a_structured["model"] == target_model
             assert a_data["reasoning_effort"] == "low"
             assert a_data.get("token_usage") and a_data["token_usage"]["total_tokens"] > 0
             print("codex_ask token_usage:", a_data["token_usage"])
@@ -110,7 +141,7 @@ def main() -> None:
             t_header, t_data, _ = parse_tool_payload(tel_resp)
             print("codex_get_telemetry HEADER:", t_header)
             assert t_data["stats"]["total_calls"] == 1
-            assert t_data["history"][0]["model"] == "gpt-6.1-sol"
+            assert t_data["history"][0]["model"] == target_model
         finally:
             if proc.stdin:
                 proc.stdin.close()

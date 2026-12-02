@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
+requires = ["uv_build>=0.8,<1"]
+build-backend = "uv_build"
 
 [project]
 name = "antigravity-codex-mcp"
-version = "2.2.0"
+version = "3.0.0"
 description = "Zero-dependency local OpenAI Codex MCP server & live Frosted Graphite MCP App monitor for Google Antigravity Orchestrator."
 readme = "README.md"
 license = { text = "MIT" }
@@ -17,5 +17,23 @@ Homepage = "https://github.com/poliucode/antigravity-codex-mcp"
 Repository = "https://github.com/poliucode/antigravity-codex-mcp"
 Issues = "https://github.com/poliucode/antigravity-codex-mcp/issues"
 
-[tool.setuptools.packages.find]
-include = ["codex_mcp*"]
+[project.scripts]
+codex-mcp = "codex_mcp.server:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.8"]
+
+[tool.uv.build-backend]
+module-name = "codex_mcp"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import * as esbuild from "esbuild";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const distDir = path.join(__dirname, "dist");
+const distDir = path.resolve(__dirname, "..", "src", "codex_mcp", "ui_dist");
 fs.mkdirSync(distDir, { recursive: true });
 
 async function buildSingleHtml(entryFile, title, outFile) {
@@ -23,6 +23,7 @@ async function buildSingleHtml(entryFile, title, outFile) {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; font-src data:;">
 <title>${title}</title>
 </head>
 <body>

@@ -17,6 +17,7 @@ import {
   renderLangButton,
   shortCwd,
   showToast,
+  toFiniteNumber,
   type TelemetryRecord,
   type TelemetrySnapshot,
 } from "./shared.js";
@@ -88,7 +89,7 @@ style.textContent = SIDEBAR_CSS;
 document.head.append(style);
 
 const root = document.getElementById("app") as HTMLDivElement;
-const app = new App({ name: "Codex Status", version: "2.2.0" }, {});
+const app = new App({ name: "Codex Status", version: "3.0.0" }, {});
 
 let snapshot: TelemetrySnapshot | null = null;
 let orb: ParticleOrb | null = null;
@@ -217,7 +218,7 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
     : "empty";
   if (!force && sig === lastRenderSig) {
     if (isRunning && rec) {
-      liveStartMono = performance.now() - (rec.elapsed_ms || 0);
+      liveStartMono = performance.now() - (toFiniteNumber(rec.elapsed_ms) ?? 0);
     }
     return;
   }
@@ -287,8 +288,9 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
 
   if (isRunning) {
     liveCallId = rec.call_id;
-    liveStartMono = performance.now() - (rec.elapsed_ms || 0);
-    const elapsed = formatDuration(rec.elapsed_ms || 0);
+    const elapsedMs = toFiniteNumber(rec.elapsed_ms) ?? 0;
+    liveStartMono = performance.now() - elapsedMs;
+    const elapsed = formatDuration(elapsedMs);
     const pct = Math.min(92, 16 + steps.length * 14);
     if (titleEl) titleEl.textContent = phaseTitle(phase, elapsed);
     if (metaEl) metaEl.textContent = `${rec.model || "codex"} · ${pct}%`;

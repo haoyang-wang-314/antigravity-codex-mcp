@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-import json
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta
 from io import StringIO
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -17,30 +17,37 @@ import time
 import unittest
 from unittest import mock
 
-MCP_DIR = Path(__file__).resolve().parents[1]
-if str(MCP_DIR) not in sys.path:
-    sys.path.insert(0, str(MCP_DIR))
+SRC_DIR = Path(__file__).resolve().parents[1] / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
 
-import codex_client
+import codex_mcp
 import codex_mcp.client as codex_mcp_client
-import run_server
+import codex_mcp.discovery as codex_mcp_discovery
+import codex_mcp.git_audit as codex_mcp_git_audit
+import codex_mcp.server as codex_mcp_server
+import codex_mcp.telemetry as codex_mcp_telemetry
 
 
 class TestCodexDiscoveryAndConfig(unittest.TestCase):
     def test_find_codex_exe_prefers_explicit_and_env(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            explicit = Path(tmp) / "explicit.exe"
-            env_exe = Path(tmp) / "env.exe"
+            suffix = ".exe" if sys.platform == "win32" else ""
+            explicit = Path(tmp) / f"explicit{suffix}"
+            env_exe = Path(tmp) / f"env{suffix}"
             explicit.write_text("", encoding="utf-8")
             env_exe.write_text("", encoding="utf-8")
+            if sys.platform != "win32":
+                os.chmod(explicit, 0o755)
+                os.chmod(env_exe, 0o755)
 
             self.assertEqual(
-                codex_client.find_codex_exe(str(explicit), appx_location_fn=lambda: None),
+                codex_mcp.find_codex_exe(str(explicit), appx_location_fn=lambda: None),
                 os.path.normpath(str(explicit)),
             )
             with mock.patch.dict(os.environ, {"CODEX_BIN": str(env_exe)}):
                 self.assertEqual(
-                    codex_client.find_codex_exe(None, appx_location_fn=lambda: None),
+                    codex_mcp.find_codex_exe(None, appx_location_fn=lambda: None),
                     os.path.normpath(str(env_exe)),
                 )
 
@@ -56,11 +63,16 @@ class TestCodexDiscoveryAndConfig(unittest.TestCase):
             )
 
             with (
-                mock.patch.dict(os.environ, {"CODEX_BIN": ""}),
-                mock.patch("codex_mcp.discovery.sys.platform", "win32"),
-                mock.patch("codex_mcp.discovery.os.path.isfile", side_effect=lambda p: os.path.normpath(p) == expected_exe),
+                mock.patch.dict(os.environ, {"CODEX_BIN": "", "SystemDrive": "C:"}),
+                mock.patch.object(codex_mcp_discovery.sys, "platform", "win32"),
+                mock.patch.object(codex_mcp_discovery, "_resolve_which_windows", return_value=None),
+                mock.patch.object(
+                    codex_mcp_discovery,
+                    "_is_usable_executable",
+                    side_effect=lambda p: os.path.normpath(p) == expected_exe,
+                ),
             ):
-                resolved = codex_client.find_codex_exe(
+                resolved = codex_mcp.find_codex_exe(
                     None,
                     config_path=cfg_file,
                     appx_location_fn=lambda: None,
@@ -71,19 +83,23 @@ class TestCodexDiscoveryAndConfig(unittest.TestCase):
         cases = (
             ("darwin", "/Applications/Codex.app/Contents/Resources/codex"),
             ("darwin", "/opt/homebrew/bin/codex"),
-            ("linux", str(Path.home() / ".local" / "bin" / "codex")),
+            ("linux", str(codex_mcp_discovery.safe_home() / ".local" / "bin" / "codex")),
             ("linux", "/usr/local/bin/codex"),
         )
         for platform, expected in cases:
             with (
                 self.subTest(platform=platform, expected=expected),
-                mock.patch("codex_mcp.discovery.sys.platform", platform),
+                mock.patch.object(codex_mcp_discovery.sys, "platform", platform),
                 mock.patch.dict(os.environ, {"CODEX_BIN": ""}),
-                mock.patch("codex_mcp.discovery.shutil.which", return_value=None),
-                mock.patch("codex_mcp.discovery.os.path.isfile", side_effect=lambda path: path == expected),
+                mock.patch.object(codex_mcp_discovery.shutil, "which", return_value=None),
+                mock.patch.object(
+                    codex_mcp_discovery,
+                    "_is_usable_executable",
+                    side_effect=lambda path: os.path.normpath(path) == os.path.normpath(expected),
+                ),
             ):
                 appx_location_fn = mock.Mock()
-                actual = codex_client.find_codex_exe(appx_location_fn=appx_location_fn)
+                actual = codex_mcp.find_codex_exe(appx_location_fn=appx_location_fn)
                 self.assertEqual(actual, os.path.normpath(expected))
                 appx_location_fn.assert_not_called()
 
@@ -91,7 +107,7 @@ class TestCodexDiscoveryAndConfig(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             (base / "config.toml").write_text(
-                'model = "gpt-6.2-sol"\nmodel_reasoning_effort = "medium"\nservice_tier = "default"\n',
+                'model = "gpt-5.3-codex"\nmodel_reasoning_effort = "medium"\nservice_tier = "default"\n',
                 encoding="utf-8",
             )
             (base / "models_cache.json").write_text(
@@ -99,8 +115,8 @@ class TestCodexDiscoveryAndConfig(unittest.TestCase):
                     {
                         "models": [
                             {
-                                "slug": "gpt-6.2-sol",
-                                "display_name": "GPT-6.2-Sol",
+                                "slug": "gpt-5.3-codex",
+                                "display_name": "GPT-5.3-Codex",
                                 "default_reasoning_level": "low",
                                 "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}],
                                 "visibility": "list",
@@ -110,19 +126,19 @@ class TestCodexDiscoveryAndConfig(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            defaults = codex_client.read_codex_defaults(base)
-            self.assertEqual(defaults["default_model"], "gpt-6.2-sol")
+            defaults = codex_mcp.read_codex_defaults(base)
+            self.assertEqual(defaults["default_model"], "gpt-5.3-codex")
             self.assertEqual(defaults["default_reasoning_effort"], "medium")
-            self.assertIn("gpt-6.2-sol", defaults["cached_models"])
+            self.assertIn("gpt-5.3-codex", defaults["cached_models"])
             self.assertEqual(
-                defaults["cached_models"]["gpt-6.2-sol"]["supported_reasoning_levels"],
+                defaults["cached_models"]["gpt-5.3-codex"]["supported_reasoning_levels"],
                 ["low", "high"],
             )
 
     def test_git_delta_reports_non_git_gracefully(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            self.assertIsNone(codex_client.get_git_status_map(tmp))
-            delta = codex_client.compute_git_delta(tmp, None)
+            self.assertIsNone(codex_mcp.get_git_status_map(tmp))
+            delta = codex_mcp.compute_git_delta(tmp, None)
             self.assertEqual(delta, {"is_git_repo": False, "changed_files": [], "diff_stat": ""})
 
     def test_git_delta_detects_edits_to_already_dirty_files(self) -> None:
@@ -150,20 +166,23 @@ class TestCodexDiscoveryAndConfig(unittest.TestCase):
             untouched.write_bytes(b"user edits\n")
             untracked = root / "untracked.txt"
             untracked.write_bytes(b"first\n")
-            before = codex_client.get_git_status_map(str(subdir))
-            self.assertEqual(codex_client.compute_git_delta(str(subdir), before)["diff_stat"], "")
+            before = codex_mcp.get_git_status_map(str(subdir))
+            self.assertEqual(codex_mcp.compute_git_delta(str(subdir), before)["diff_stat"], "")
 
             old_stat = touched.stat()
             touched.write_bytes(b"codex\n")
             os.utime(touched, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
             untracked.write_bytes(b"second\n")
             (root / "new.txt").write_bytes(b"new\n")
-            delta = codex_client.compute_git_delta(str(subdir), before)
-            self.assertEqual(delta["changed_files"], [
-                {"path": "new.txt", "status": "??"},
-                {"path": "untracked.txt", "status": "??"},
-                {"path": "workspace/dirty file.txt", "status": "M"},
-            ])
+            delta = codex_mcp.compute_git_delta(str(subdir), before)
+            self.assertEqual(
+                delta["changed_files"],
+                [
+                    {"path": "new.txt", "status": "??"},
+                    {"path": "untracked.txt", "status": "??"},
+                    {"path": "workspace/dirty file.txt", "status": "M"},
+                ],
+            )
             self.assertIn("workspace/dirty file.txt", delta["diff_stat"])
             self.assertNotIn("previously-dirty.txt", delta["diff_stat"])
 
@@ -172,7 +191,7 @@ class TestTelemetryStore(unittest.TestCase):
     def test_daily_trend_and_p95_use_all_history(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "telemetry.jsonl"
-            store = codex_client.TelemetryStore(path=path)
+            store = codex_mcp.TelemetryStore(path=path)
             today = datetime.now().astimezone().date()
             days = [(today - timedelta(days=i)).isoformat() for i in range(6, -1, -1)]
             self.assertEqual(store.get_snapshot()["stats"]["p95_duration_ms"], 0)
@@ -180,10 +199,12 @@ class TestTelemetryStore(unittest.TestCase):
                 {"date": days[-1], "duration_ms": i, "status": "completed", "token_usage": {"total_tokens": 2}}
                 for i in range(1, 19)
             ]
-            records.extend([
-                {"date": days[-1], "duration_ms": 19, "status": "failed"},
-                {"date": (today - timedelta(days=7)).isoformat(), "duration_ms": 200, "status": "completed"},
-            ])
+            records.extend(
+                [
+                    {"date": days[-1], "duration_ms": 19, "status": "failed"},
+                    {"date": (today - timedelta(days=7)).isoformat(), "duration_ms": 200, "status": "completed"},
+                ]
+            )
             path.write_text("\n".join(map(json.dumps, records)), encoding="utf-8")
 
             snapshot = store.get_snapshot(limit=1)
@@ -191,19 +212,21 @@ class TestTelemetryStore(unittest.TestCase):
             self.assertEqual(len(snapshot["history"]), 1)
             self.assertEqual(stats["p95_duration_ms"], 19)
             self.assertEqual([day["date"] for day in stats["daily_7d"]], days)
-            self.assertEqual(stats["daily_7d"][0], {
-                "date": days[0], "label": days[0][5:], "calls": 0, "tokens": 0, "failed": 0,
-            })
-            self.assertEqual(stats["daily_7d"][-1], {
-                "date": days[-1], "label": days[-1][5:], "calls": 19, "tokens": 36, "failed": 1,
-            })
+            self.assertEqual(
+                stats["daily_7d"][0],
+                {"date": days[0], "label": days[0][5:], "calls": 0, "tokens": 0, "failed": 0},
+            )
+            self.assertEqual(
+                stats["daily_7d"][-1],
+                {"date": days[-1], "label": days[-1][5:], "calls": 19, "tokens": 36, "failed": 1},
+            )
 
     def test_record_active_complete_aggregate_and_clear(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            store = codex_client.TelemetryStore(path=Path(tmp) / "telemetry.jsonl")
+            store = codex_mcp.TelemetryStore(path=Path(tmp) / "telemetry.jsonl")
             cid = store.start_call(
                 tool="codex_ask",
-                model="gpt-6.1-sol",
+                model="test-model",
                 reasoning_effort="low",
                 sandbox="read-only",
                 cwd=tmp,
@@ -211,14 +234,14 @@ class TestTelemetryStore(unittest.TestCase):
             )
             snap_live = store.get_snapshot(limit=10)
             self.assertEqual(len(snap_live["active_calls"]), 1)
-            self.assertEqual(snap_live["active_calls"][0]["model"], "gpt-6.1-sol")
+            self.assertEqual(snap_live["active_calls"][0]["model"], "test-model")
 
             store.finish_call(
                 cid,
                 status="completed",
-                model="gpt-6.1-sol",
+                model="test-model",
                 reasoning_effort="low",
-                sandbox="readOnly",
+                sandbox="read-only",
                 cwd=tmp,
                 thread_id="th-1",
                 duration_ms=1200,
@@ -238,7 +261,7 @@ class TestTelemetryStore(unittest.TestCase):
             self.assertEqual(snap["stats"]["success_count"], 1)
             self.assertEqual(snap["stats"]["total_tokens"], 1150)
             self.assertEqual(snap["stats"]["cache_hit_rate"], 40.0)
-            self.assertEqual(snap["stats"]["by_model"][0]["model"], "gpt-6.1-sol")
+            self.assertEqual(snap["stats"]["by_model"][0]["model"], "test-model")
             self.assertEqual(snap["history"][0]["thread_id"], "th-1")
 
             store.clear()
@@ -250,12 +273,12 @@ class TestTelemetryStore(unittest.TestCase):
 class TestAppServerClient(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = self.enterContext(tempfile.TemporaryDirectory())
-        self.client = codex_client.CodexAppServerClient(sys.executable)
-        self.client.telemetry = codex_client.TelemetryStore(Path(self.tmp) / "telemetry.jsonl")
+        self.client = codex_mcp.CodexAppServerClient(sys.executable, data_dir=self.tmp)
         self.addCleanup(self.client.shutdown)
 
     def test_turn_notifications_update_live_steps_and_keep_final_message(self) -> None:
         snapshots = []
+
         def request(method, params, *, timeout_sec):
             if method == "thread/start":
                 return {"thread": {"id": "th-1"}}
@@ -292,8 +315,14 @@ class TestAppServerClient(unittest.TestCase):
 
     def test_step_history_is_bounded(self) -> None:
         store = self.client.telemetry
-        call_id = store.start_call(tool="codex_ask", model=None, reasoning_effort=None,
-                                   sandbox="read-only", cwd=self.tmp, prompt="Test")
+        call_id = store.start_call(
+            tool="codex_ask",
+            model=None,
+            reasoning_effort=None,
+            sandbox="read-only",
+            cwd=self.tmp,
+            prompt="Test",
+        )
         for i in range(14):
             store.record_step(call_id, "reasoning", str(i))
         active = store.get_snapshot()["active_calls"][0]
@@ -328,7 +357,7 @@ class TestAppServerClient(unittest.TestCase):
             mock.patch.object(self.client.telemetry, "start_call", side_effect=track_call),
             ThreadPoolExecutor(max_workers=2) as pool,
         ):
-            self.client._threads["th-1"] = {"thread_id": "th-1"}
+            self.client._threads["th-1"] = {"thread_id": "th-1", "sandbox": "read-only", "cwd": self.tmp}
             first = pool.submit(self.client.ask, prompt="first", cwd=self.tmp, thread_id="th-1")
             try:
                 self.assertTrue(entered.wait(5))
@@ -352,8 +381,11 @@ class TestAppServerClient(unittest.TestCase):
         popen = subprocess.Popen
         script = "import sys\nfor i in range(80): print(f'diagnostic {i:02}', file=sys.stderr)"
         self.client._threads["stale"] = {"thread_id": "stale"}
-        with mock.patch.object(codex_mcp_client.subprocess, "Popen",
-                               side_effect=lambda args, **kwargs: popen([sys.executable, "-c", script], **kwargs)):
+        with mock.patch.object(
+            codex_mcp_client.subprocess,
+            "Popen",
+            side_effect=lambda args, **kwargs: popen([sys.executable, "-c", script], **kwargs),
+        ):
             with self.assertRaises(RuntimeError) as error:
                 self.client.ensure_started()
         self.assertEqual(self.client.manage_threads("list")["count"], 0)
@@ -362,28 +394,31 @@ class TestAppServerClient(unittest.TestCase):
         self.assertNotIn("diagnostic 19", lines)
 
     def test_doctor_reports_bundle_health_and_model_metadata(self) -> None:
-        dist = Path(self.tmp) / "ui" / "dist"
-        dist.mkdir(parents=True)
-        (dist / "sidebar.html").write_bytes(b"side")
+        ui_dir = Path(self.tmp) / "ui_dist"
+        ui_dir.mkdir(parents=True)
+        (ui_dir / "sidebar.html").write_bytes(b"side")
         models = {
-            "user_agent": "codex/test", "account": {"type": "chatgpt"},
-            "configured_default_model": "test-model", "configured_default_reasoning_effort": "high",
+            "user_agent": "codex/test",
+            "account": {"type": "chatgpt"},
+            "configured_default_model": "test-model",
+            "configured_default_reasoning_effort": "high",
             "models": [{"id": "test-model"}],
         }
         with (
-            mock.patch.object(codex_mcp_client, "_PROJECT_ROOT", Path(self.tmp)),
+            mock.patch.dict(os.environ, {"CODEX_MCP_UI_DIR": str(ui_dir)}),
             mock.patch.object(self.client, "ensure_started") as ensure_started,
             mock.patch.object(self.client, "list_models", return_value=models) as list_models,
         ):
             missing = self.client.run_doctor()
             self.assertFalse(missing["ok"])
             self.assertFalse(missing["ui_bundles"]["dashboard"]["exists"])
-            (dist / "dashboard.html").write_bytes(b"dashboard")
+            (ui_dir / "dashboard.html").write_bytes(b"dashboard")
             report = self.client.run_doctor()
 
         self.assertEqual(ensure_started.call_count, 2)
         self.assertEqual(list_models.call_count, 2)
         self.assertTrue(report["ok"])
+        self.assertEqual(report["server_version"], codex_mcp.__version__)
         self.assertEqual(report["python_version"], sys.version.split()[0])
         self.assertEqual(report["codex_exe"], os.path.normpath(sys.executable))
         self.assertEqual(report["account"], {"type": "chatgpt"})
@@ -407,7 +442,6 @@ class TestAppServerClient(unittest.TestCase):
         with mock.patch.dict(os.environ, {"CODEX_DEFAULT_TIMEOUT_SEC": ""}):
             self.assertEqual(_resolve_timeout(None, 600.0), 600.0)
 
-        # Simulate active progress events keeping a short idle timeout alive, then completing cleanly.
         orig_max = max
 
         def _request(method: str, params: dict, timeout_sec: float = 30.0) -> dict:
@@ -419,8 +453,21 @@ class TestAppServerClient(unittest.TestCase):
                     time.sleep(0.08)
                     q.put({"method": "item/started", "params": {"turnId": "t1", "item": {"type": "reasoning"}}})
                     time.sleep(0.08)
-                    q.put({"method": "item/completed", "params": {"turnId": "t1", "item": {"type": "agentMessage", "phase": "final_answer", "text": "done"}}})
-                    q.put({"method": "turn/completed", "params": {"turnId": "t1", "turn": {"id": "t1", "status": "completed"}}})
+                    q.put(
+                        {
+                            "method": "item/completed",
+                            "params": {
+                                "turnId": "t1",
+                                "item": {"type": "agentMessage", "phase": "final_answer", "text": "done"},
+                            },
+                        }
+                    )
+                    q.put(
+                        {
+                            "method": "turn/completed",
+                            "params": {"turnId": "t1", "turn": {"id": "t1", "status": "completed"}},
+                        }
+                    )
 
                 threading.Thread(target=_emit, daemon=True).start()
                 return {"turn": {"id": "t1"}}
@@ -428,15 +475,20 @@ class TestAppServerClient(unittest.TestCase):
 
         with (
             mock.patch.object(self.client, "_request", side_effect=_request),
-            mock.patch.object(codex_mcp_client, "max", create=True, side_effect=lambda a, b: b if a == 10.0 and b < 1.0 else orig_max(a, b)),
+            mock.patch.object(
+                codex_mcp_client,
+                "max",
+                create=True,
+                side_effect=lambda a, b: b if a == 10.0 and b < 1.0 else orig_max(a, b),
+            ),
         ):
             res = self.client._run_turn(
                 "th-idle",
-                {"model": "gpt-6.2-astra", "reasoning_effort": "high", "sandbox": "readOnly"},
+                {"model": "test-model", "reasoning_effort": "high", "sandbox": "readOnly"},
                 "prompt",
                 self.tmp,
                 "read-only",
-                "gpt-6.2-astra",
+                "test-model",
                 "high",
                 0.12,
                 time.monotonic(),
@@ -444,17 +496,17 @@ class TestAppServerClient(unittest.TestCase):
                 None,
             )
             self.assertEqual(res["text"], "done")
+            self.assertEqual(res["sandbox"], "read-only")
 
-            # Now simulate no events at all -> idle timeout error must include thread_id & last_step.
             with mock.patch.object(self.client, "_request", return_value={"turn": {"id": "t2"}}):
                 with self.assertRaises(RuntimeError) as ctx:
                     self.client._run_turn(
                         "th-stuck",
-                        {"model": "gpt-6.2-astra", "reasoning_effort": "high", "sandbox": "readOnly"},
+                        {"model": "test-model", "reasoning_effort": "high", "sandbox": "readOnly"},
                         "prompt",
                         self.tmp,
                         "read-only",
-                        "gpt-6.2-astra",
+                        "test-model",
                         "high",
                         0.08,
                         time.monotonic(),
@@ -480,14 +532,12 @@ class TestAppServerClient(unittest.TestCase):
         self.client._quota_cache = None
         self.client._load_quota_disk_cache()
 
-        # Fresh disk cache returns immediately without calling live RPC.
         with mock.patch.object(self.client, "_fetch_rate_limits_live") as live_fetch:
             q = self.client.get_rate_limits(force=False)
             self.assertEqual(q["primary"]["remaining_percent"], 90)
             self.assertEqual(q["secondary"]["remaining_percent"], 60)
             live_fetch.assert_not_called()
 
-        # Telemetry snapshot includes cached quota for zero-CLS instant rendering.
         snap = self.client.get_telemetry(limit=5)
         self.assertEqual(snap["quota"]["primary"]["remaining_percent"], 90)
 
@@ -495,15 +545,15 @@ class TestAppServerClient(unittest.TestCase):
 class TestMcpFramingAndApps(unittest.TestCase):
     def test_initialize_tools_and_resources(self) -> None:
         dummy_client = mock.MagicMock()
-        init_res = run_server.handle_message(
+        init_res = codex_mcp_server.handle_message(
             dummy_client,
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
         )
         self.assertEqual(init_res["protocolVersion"], "2025-03-26")
-        self.assertEqual(init_res["serverInfo"]["version"], codex_client.__version__)
+        self.assertEqual(init_res["serverInfo"]["version"], codex_mcp.__version__)
         self.assertEqual(init_res["capabilities"], {"tools": {}, "resources": {}})
 
-        tools_res = run_server.handle_message(
+        tools_res = codex_mcp_server.handle_message(
             dummy_client,
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
         )
@@ -528,16 +578,22 @@ class TestMcpFramingAndApps(unittest.TestCase):
                 "codex_app_threads",
             ],
         )
+        self.assertTrue(by_name["codex_run_task"]["annotations"]["destructiveHint"])
+        self.assertTrue(by_name["codex_start_task"]["annotations"]["destructiveHint"])
+        self.assertTrue(by_name["codex_clear_telemetry"]["annotations"]["destructiveHint"])
+        self.assertTrue(by_name["codex_cancel_task"]["annotations"]["destructiveHint"])
+        self.assertFalse(by_name["codex_ask"]["annotations"]["destructiveHint"])
+
         self.assertNotIn("_meta", by_name["codex_ask"])
         self.assertNotIn("_meta", by_name["codex_run_task"])
         self.assertNotIn("_meta", by_name["codex_start_task"])
         self.assertNotIn("_meta", by_name["codex_task_status"])
-        self.assertEqual(by_name["codex_open_monitor"]["_meta"]["ui"]["resourceUri"], run_server.DASHBOARD_URI)
+        self.assertEqual(by_name["codex_open_monitor"]["_meta"]["ui"]["resourceUri"], codex_mcp_server.DASHBOARD_URI)
         self.assertEqual(
             [ep["type"] for ep in by_name["codex_open_monitor"]["_meta"]["com.google.antigravity/ui"]["entrypoints"]],
             ["global"],
         )
-        self.assertEqual(by_name["codex_open_status"]["_meta"]["ui"]["resourceUri"], run_server.SIDEBAR_URI)
+        self.assertEqual(by_name["codex_open_status"]["_meta"]["ui"]["resourceUri"], codex_mcp_server.SIDEBAR_URI)
         self.assertEqual(
             [ep["type"] for ep in by_name["codex_open_status"]["_meta"]["com.google.antigravity/ui"]["entrypoints"]],
             ["aux_pane"],
@@ -549,12 +605,17 @@ class TestMcpFramingAndApps(unittest.TestCase):
             self.assertEqual(by_name[app_name]["_meta"]["ui"]["visibility"], ["app"])
             self.assertEqual(by_name[app_name]["inputSchema"], by_name[public_name]["inputSchema"])
 
-        res_list = run_server.handle_message(
+        res_list = codex_mcp_server.handle_message(
             dummy_client,
             {"jsonrpc": "2.0", "id": 3, "method": "resources/list", "params": {}},
         )
         uris = [r["uri"] for r in res_list["resources"]]
-        self.assertEqual(uris, [run_server.SIDEBAR_URI, run_server.DASHBOARD_URI])
+        self.assertEqual(uris, [codex_mcp_server.SIDEBAR_URI, codex_mcp_server.DASHBOARD_URI])
+        for res in res_list["resources"]:
+            self.assertEqual(
+                res["_meta"]["ui"]["csp"],
+                {"connectDomains": [], "resourceDomains": [], "frameDomains": []},
+            )
 
     def test_app_tools_dispatch_and_format_output(self) -> None:
         client = mock.Mock()
@@ -568,15 +629,30 @@ class TestMcpFramingAndApps(unittest.TestCase):
         }
         for name, arguments, data, header in (
             ("codex_app_models", {}, client.list_models.return_value, "[Codex Default Model: test-model"),
-            ("codex_app_threads", {"action": "close", "thread_id": "th-1"}, client.manage_threads.return_value,
-             "[Codex Threads Action: close]"),
-            ("codex_app_health", {}, client.run_doctor.return_value, "[Codex Health: OK | Protocol: codex app-server --stdio"),
-            ("codex_app_quota", {"force": True}, client.get_rate_limits.return_value, "[Codex Quota | 5h Remaining: 95% | Weekly Remaining: 66%]"),
+            (
+                "codex_app_threads",
+                {"action": "close", "thread_id": "th-1"},
+                client.manage_threads.return_value,
+                "[Codex Threads Action: close]",
+            ),
+            (
+                "codex_app_health",
+                {},
+                client.run_doctor.return_value,
+                "[Codex Health: OK | Protocol: codex app-server --stdio",
+            ),
+            (
+                "codex_app_quota",
+                {"force": True},
+                client.get_rate_limits.return_value,
+                "[Codex Quota | 5h Remaining: 95% | Weekly Remaining: 66%]",
+            ),
         ):
             with self.subTest(name=name):
-                result = run_server.handle_message(client, {
-                    "method": "tools/call", "params": {"name": name, "arguments": arguments},
-                })
+                result = codex_mcp_server.handle_message(
+                    client,
+                    {"method": "tools/call", "params": {"name": name, "arguments": arguments}},
+                )
                 self.assertEqual(result["structuredContent"], data)
                 self.assertTrue(result["content"][0]["text"].startswith(header))
         client.list_models.assert_called_once_with()
@@ -585,44 +661,55 @@ class TestMcpFramingAndApps(unittest.TestCase):
         client.get_rate_limits.assert_called_once_with(force=True)
 
     def test_doctor_cli_prints_json_and_returns_health_status(self) -> None:
-        for ok in (True, False):
-            with (
-                self.subTest(ok=ok),
-                mock.patch.object(sys, "argv", ["run_server.py", "--doctor"]),
-                mock.patch.object(run_server, "CodexAppServerClient") as client_class,
-                redirect_stdout(StringIO()) as output,
-            ):
-                report = {"ok": ok, "model_count": int(ok)}
-                client_class.return_value.run_doctor.return_value = report
-                self.assertEqual(run_server.main(), 0 if ok else 1)
-                self.assertEqual(json.loads(output.getvalue()), report)
-                client_class.return_value.run_doctor.assert_called_once_with()
+        with tempfile.TemporaryDirectory() as tmp:
+            for ok in (True, False):
+                with (
+                    self.subTest(ok=ok),
+                    mock.patch.object(codex_mcp_server, "CodexAppServerClient") as client_class,
+                    redirect_stdout(StringIO()) as output,
+                ):
+                    report = {"ok": ok, "model_count": int(ok)}
+                    client_class.return_value.run_doctor.return_value = report
+                    self.assertEqual(codex_mcp_server.main(["--doctor", "--data-dir", tmp]), 0 if ok else 1)
+                    self.assertEqual(json.loads(output.getvalue()), report)
+                    client_class.assert_called_once_with(data_dir=tmp)
+                    client_class.return_value.run_doctor.assert_called_once_with()
 
     def test_resources_read_and_structured_content(self) -> None:
         dummy_client = mock.MagicMock()
         dummy_client.ask.return_value = {
             "status": "completed",
             "thread_id": "th-9",
-            "model": "gpt-6.1-sol",
+            "model": "test-model",
             "reasoning_effort": "low",
-            "sandbox": "readOnly",
+            "sandbox": "read-only",
             "text": "OK",
         }
 
-        call_res = run_server.handle_message(
+        call_res = codex_mcp_server.handle_message(
             dummy_client,
             {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "codex_ask", "arguments": {"prompt": "hi"}}},
         )
         self.assertIn("structuredContent", call_res)
-        self.assertEqual(call_res["structuredContent"]["model"], "gpt-6.1-sol")
-        self.assertIn("gpt-6.1-sol", call_res["content"][0]["text"].splitlines()[0])
+        self.assertEqual(call_res["structuredContent"]["model"], "test-model")
+        self.assertIn("test-model", call_res["content"][0]["text"].splitlines()[0])
 
-        card_read = run_server.handle_message(
-            dummy_client,
-            {"jsonrpc": "2.0", "id": 5, "method": "resources/read", "params": {"uri": run_server.CARD_URI}},
-        )
-        self.assertEqual(card_read["contents"][0]["mimeType"], run_server.MIME_MCP_APP)
-        self.assertIn("<!doctype html>", card_read["contents"][0]["text"].lower())
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "sidebar.html").write_text("<!doctype html><html><body>sidebar</body></html>", encoding="utf-8")
+            (Path(tmp) / "dashboard.html").write_text("<!doctype html><html><body>dashboard</body></html>", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"CODEX_MCP_UI_DIR": tmp}):
+                for uri in (codex_mcp_server.SIDEBAR_URI, codex_mcp_server.DASHBOARD_URI):
+                    read_res = codex_mcp_server.handle_message(
+                        dummy_client,
+                        {"jsonrpc": "2.0", "id": 5, "method": "resources/read", "params": {"uri": uri}},
+                    )
+                    item = read_res["contents"][0]
+                    self.assertEqual(item["mimeType"], codex_mcp_server.MIME_MCP_APP)
+                    self.assertIn("<!doctype html>", item["text"].lower())
+                    self.assertEqual(
+                        item["_meta"]["ui"]["csp"],
+                        {"connectDomains": [], "resourceDomains": [], "frameDomains": []},
+                    )
 
 
 if __name__ == "__main__":

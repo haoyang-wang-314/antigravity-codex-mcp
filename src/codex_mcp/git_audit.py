@@ -8,22 +8,35 @@ import stat
 import subprocess
 from typing import Any
 
+from codex_mcp._platform import popen_kwargs, resolve_system_exe
+
 
 _MAX_HASH_BYTES = 2 * 1024 * 1024
 _FileFingerprint = tuple[int, int, str | None]
 _GitStatusMap = dict[str, tuple[str, _FileFingerprint | None]]
 
 
-def _run_git(cwd: str, args: list[str], timeout_sec: float = 10.0) -> subprocess.CompletedProcess[str] | None:
+def _run_git(
+    cwd: str,
+    args: list[str],
+    timeout_sec: float = 10.0,
+    *,
+    input_data: str | None = None,
+) -> subprocess.CompletedProcess[str] | None:
+    git_exe = resolve_system_exe("git")
+    if not git_exe:
+        return None
     try:
         return subprocess.run(
-            ["git", "-C", cwd, *args],
+            [git_exe, "-C", cwd, *args],
+            input=input_data,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
             timeout=timeout_sec,
             check=False,
+            **popen_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -51,7 +64,7 @@ def _file_fingerprint(path: Path) -> _FileFingerprint | None:
 
 def _git_root(cwd: str) -> str | None:
     probe = _run_git(cwd, ["rev-parse", "--show-toplevel"])
-    return probe.stdout.rstrip("\n") if probe and probe.returncode == 0 else None
+    return probe.stdout.rstrip("\r\n") if probe and probe.returncode == 0 else None
 
 
 def get_git_status_map(cwd: str) -> _GitStatusMap | None:
@@ -74,6 +87,24 @@ def get_git_status_map(cwd: str) -> _GitStatusMap | None:
             next(entries, None)
         result[path] = (code, _file_fingerprint(Path(root) / path))
     return result
+
+
+def _chunk_paths(paths: list[str], *, max_chars: int = 6000) -> list[list[str]]:
+    chunks: list[list[str]] = []
+    current: list[str] = []
+    current_chars = 0
+    for path in paths:
+        cost = len(path) + 4
+        if current and current_chars + cost > max_chars:
+            chunks.append(current)
+            current = [path]
+            current_chars = cost
+        else:
+            current.append(path)
+            current_chars += cost
+    if current:
+        chunks.append(current)
+    return chunks
 
 
 def compute_git_delta(
@@ -101,8 +132,13 @@ def compute_git_delta(
 
     changed_paths = [item["path"] for item in changed_files if item["status"] != "??"]
     root = _git_root(cwd) if changed_paths else None
-    diff_proc = _run_git(root, ["--literal-pathspecs", "diff", "--stat", "--", *changed_paths]) if root else None
-    diff_stat = diff_proc.stdout.strip() if diff_proc and diff_proc.returncode == 0 else ""
+    diff_parts: list[str] = []
+    if root:
+        for chunk in _chunk_paths(changed_paths):
+            diff_proc = _run_git(root, ["--literal-pathspecs", "diff", "--stat", "--", *chunk])
+            if diff_proc and diff_proc.returncode == 0 and diff_proc.stdout.strip():
+                diff_parts.append(diff_proc.stdout.strip())
+    diff_stat = "\n".join(diff_parts)
 
     return {
         "is_git_repo": True,

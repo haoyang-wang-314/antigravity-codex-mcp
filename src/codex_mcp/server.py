@@ -2,24 +2,40 @@
 
 from __future__ import annotations
 
+import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
-from pathlib import Path
+import signal
 import sys
 import threading
 from typing import Any
 
 from codex_mcp import CodexAppServerClient, __version__
+from codex_mcp._platform import read_ui_bundle
 
 
 SERVER_INFO = {"name": "codex-mcp", "version": __version__}
 
-CARD_URI = "ui://codex/card.html"
 SIDEBAR_URI = "ui://codex/sidebar.html"
 DASHBOARD_URI = "ui://codex/dashboard.html"
 MIME_MCP_APP = "text/html;profile=mcp-app"
-UI_DIST_DIR = Path(__file__).resolve().parent / "ui" / "dist"
+UI_CSP: dict[str, list[str]] = {
+    "connectDomains": [],
+    "resourceDomains": [],
+    "frameDomains": [],
+}
+UI_RESOURCE_META: dict[str, Any] = {
+    "ui": {
+        "prefersBorder": False,
+        "csp": UI_CSP,
+    }
+}
+
 MAX_STRUCTURED_BYTES = 512 * 1024
+MAX_TEXT_BYTES = 256 * 1024
+MAX_STDIO_LINE_BYTES = 16 * 1024 * 1024
+
+_TASK_TOOLS = frozenset({"codex_ask", "codex_run_task"})
 
 RESOURCES: list[dict[str, Any]] = [
     {
@@ -27,14 +43,14 @@ RESOURCES: list[dict[str, Any]] = [
         "name": "Codex Execution Status",
         "description": "Minimalist right-pane execution monitor showing live 4-state morphing particle orb, progress, and step checklist.",
         "mimeType": MIME_MCP_APP,
-        "_meta": {"ui": {"prefersBorder": False}},
+        "_meta": UI_RESOURCE_META,
     },
     {
         "uri": DASHBOARD_URI,
         "name": "Codex Monitor",
         "description": "Full global dashboard for local official Codex quota (5h/weekly), token telemetry, 7-day trends, history, and threads.",
         "mimeType": MIME_MCP_APP,
-        "_meta": {"ui": {"prefersBorder": False}},
+        "_meta": UI_RESOURCE_META,
     },
 ]
 
@@ -43,7 +59,7 @@ TOOLS: list[dict[str, Any]] = [
         "name": "codex_list_models",
         "description": (
             "List locally available OpenAI Codex models, supported reasoning efforts, "
-            "configured default model/effort, and detected codex.exe path."
+            "configured default model/effort, and detected codex executable path."
         ),
         "inputSchema": {
             "type": "object",
@@ -67,7 +83,7 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "prompt": {"type": "string", "minLength": 1},
-                "model": {"type": "string", "description": "Optional Codex model id (e.g. gpt-6.2-sol, gpt-6.2-astra)."},
+                "model": {"type": "string", "description": "Optional Codex model id."},
                 "reasoning_effort": {
                     "type": "string",
                     "enum": ["low", "medium", "high", "xhigh", "max", "ultra"],
@@ -75,7 +91,13 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "thread_id": {"type": "string", "description": "Optional existing thread_id for multi-turn follow-up."},
                 "cwd": {"type": "string", "description": "Optional working directory for read-only inspection."},
-                "timeout_sec": {"type": "number", "minimum": 10, "maximum": 3600, "default": 600, "description": "Idle timeout in seconds (auto-extends while Codex emits progress events)."},
+                "timeout_sec": {
+                    "type": "number",
+                    "minimum": 10,
+                    "maximum": 3600,
+                    "default": 600,
+                    "description": "Idle timeout in seconds (auto-extends while Codex emits progress events).",
+                },
             },
             "required": ["prompt"],
             "additionalProperties": False,
@@ -91,7 +113,9 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Delegate a coding task to local Codex sequentially in the given workspace cwd "
             "(defaults to sandbox='workspace-write'). Returns the exact Codex model and "
-            "reasoning effort used, thread_id, summary text, changed_files, and diff_stat."
+            "reasoning effort used, thread_id, summary text, changed_files, and diff_stat. "
+            "For tasks likely to exceed ~2 minutes (scaffolding, dependency sync, large refactors), "
+            "prefer codex_start_task + codex_task_status to avoid MCP client RPC timeouts."
         ),
         "inputSchema": {
             "type": "object",
@@ -110,14 +134,20 @@ TOOLS: list[dict[str, Any]] = [
                     "default": "workspace-write",
                 },
                 "thread_id": {"type": "string", "description": "Optional existing thread_id for rework/follow-up."},
-                "timeout_sec": {"type": "number", "minimum": 10, "maximum": 3600, "default": 900, "description": "Idle timeout in seconds (auto-extends while Codex emits progress events)."},
+                "timeout_sec": {
+                    "type": "number",
+                    "minimum": 10,
+                    "maximum": 3600,
+                    "default": 900,
+                    "description": "Idle timeout in seconds (auto-extends while Codex emits progress events).",
+                },
             },
             "required": ["prompt", "cwd"],
             "additionalProperties": False,
         },
         "annotations": {
             "readOnlyHint": False,
-            "destructiveHint": False,
+            "destructiveHint": True,
             "openWorldHint": True,
         },
     },
@@ -143,14 +173,20 @@ TOOLS: list[dict[str, Any]] = [
                     "default": "workspace-write",
                 },
                 "thread_id": {"type": "string"},
-                "timeout_sec": {"type": "number", "minimum": 10, "maximum": 7200, "default": 1800, "description": "Idle timeout in seconds (auto-extends while Codex emits progress events)."},
+                "timeout_sec": {
+                    "type": "number",
+                    "minimum": 10,
+                    "maximum": 7200,
+                    "default": 1800,
+                    "description": "Idle timeout in seconds (auto-extends while Codex emits progress events).",
+                },
             },
             "required": ["prompt", "cwd"],
             "additionalProperties": False,
         },
         "annotations": {
             "readOnlyHint": False,
-            "destructiveHint": False,
+            "destructiveHint": True,
             "openWorldHint": True,
         },
     },
@@ -329,20 +365,101 @@ _STDOUT_LOCK = threading.Lock()
 def _write_stdout(message: dict[str, Any]) -> None:
     payload = (json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8")
     with _STDOUT_LOCK:
-        sys.stdout.buffer.write(payload)
-        sys.stdout.buffer.flush()
+        try:
+            sys.stdout.buffer.write(payload)
+            sys.stdout.buffer.flush()
+        except (BrokenPipeError, OSError):
+            pass
+
+
+def _encoded_size(data: Any) -> int:
+    return len(json.dumps(data, ensure_ascii=False).encode("utf-8"))
 
 
 def _bound_structured_content(data: dict[str, Any]) -> dict[str, Any]:
-    encoded = json.dumps(data, ensure_ascii=False).encode("utf-8")
-    if len(encoded) <= MAX_STRUCTURED_BYTES:
+    if _encoded_size(data) <= MAX_STRUCTURED_BYTES:
         return data
+
     bounded = dict(data)
     if isinstance(bounded.get("text"), str) and len(bounded["text"]) > 8000:
         bounded["text"] = bounded["text"][:8000] + "\n...[truncated for UI]"
     if isinstance(bounded.get("diff_stat"), str) and len(bounded["diff_stat"]) > 4000:
         bounded["diff_stat"] = bounded["diff_stat"][:4000] + "\n...[truncated]"
+    if isinstance(bounded.get("changed_files"), list) and len(bounded["changed_files"]) > 200:
+        bounded["changed_files"] = bounded["changed_files"][:200]
+        bounded["changed_files_truncated"] = True
+
+    if _encoded_size(bounded) <= MAX_STRUCTURED_BYTES:
+        return bounded
+
+    if isinstance(bounded.get("history"), list):
+        compact_history: list[dict[str, Any]] = []
+        for item in bounded["history"]:
+            if not isinstance(item, dict):
+                continue
+            copy_item = dict(item)
+            copy_item.pop("steps", None)
+            for field, limit in (("prompt_preview", 120), ("summary_preview", 200), ("diff_stat", 300), ("error", 200)):
+                if isinstance(copy_item.get(field), str) and len(copy_item[field]) > limit:
+                    copy_item[field] = copy_item[field][:limit] + "..."
+            if isinstance(copy_item.get("changed_files"), list) and len(copy_item["changed_files"]) > 20:
+                copy_item["changed_files"] = copy_item["changed_files"][:20]
+            compact_history.append(copy_item)
+        bounded["history"] = compact_history
+        while bounded["history"] and _encoded_size(bounded) > MAX_STRUCTURED_BYTES:
+            bounded["history"].pop()
+            bounded["history_truncated"] = True
+
+    if _encoded_size(bounded) <= MAX_STRUCTURED_BYTES:
+        return bounded
+
+    if isinstance(bounded.get("text"), str) and len(bounded["text"]) > 1000:
+        bounded["text"] = bounded["text"][:1000] + "\n...[truncated]"
+    if isinstance(bounded.get("diff_stat"), str) and len(bounded["diff_stat"]) > 500:
+        bounded["diff_stat"] = bounded["diff_stat"][:500] + "\n...[truncated]"
+    if isinstance(bounded.get("changed_files"), list):
+        while bounded["changed_files"] and _encoded_size(bounded) > MAX_STRUCTURED_BYTES:
+            bounded["changed_files"].pop()
+            bounded["changed_files_truncated"] = True
+
     return bounded
+
+
+def _bound_text_output(text: str) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= MAX_TEXT_BYTES:
+        return text
+    suffix = "\n...[truncated]"
+    budget = max(64, MAX_TEXT_BYTES - len(suffix.encode("utf-8")))
+    return encoded[:budget].decode("utf-8", errors="ignore") + suffix
+
+
+def _format_monitor_summary(data: dict[str, Any]) -> dict[str, Any]:
+    stats = data.get("stats") or {}
+    active = data.get("active_calls") or []
+    summary: dict[str, Any] = {
+        "active_count": len(active),
+        "stats": {
+            "today_calls": stats.get("today_calls", 0),
+            "total_calls": stats.get("total_calls", 0),
+            "success_count": stats.get("success_count", 0),
+            "failed_count": stats.get("failed_count", 0),
+            "avg_duration_ms": stats.get("avg_duration_ms", 0),
+            "p95_duration_ms": stats.get("p95_duration_ms", 0),
+            "total_tokens": stats.get("total_tokens", 0),
+            "cache_hit_rate": stats.get("cache_hit_rate", 0.0),
+        },
+    }
+    quota = data.get("quota")
+    if isinstance(quota, dict):
+        summary["quota"] = {
+            "available": quota.get("available"),
+            "mode": quota.get("mode"),
+            "plan_type": quota.get("plan_type"),
+            "primary_remaining_percent": (quota.get("primary") or {}).get("remaining_percent"),
+            "secondary_remaining_percent": (quota.get("secondary") or {}).get("remaining_percent"),
+        }
+    return summary
 
 
 def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
@@ -362,11 +479,20 @@ def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
             f"Today: {stats.get('today_calls', 0)} | Total: {stats.get('total_calls', 0)} | "
             f"Tokens: {stats.get('total_tokens', 0)}]"
         )
+        if tool_name in {"codex_open_monitor", "codex_open_status"}:
+            # Never leak historical prompts/summaries/errors back into LLM context.
+            summary = _format_monitor_summary(data)
+            return _bound_text_output(
+                f"{header}\n{json.dumps(summary, ensure_ascii=False, separators=(',', ':'))}"
+            )
     elif tool_name == "codex_clear_telemetry":
         header = "[Codex Telemetry Cleared]"
     elif tool_name == "codex_app_health":
         status = "OK" if data.get("ok") else "DEGRADED"
-        header = f"[Codex Health: {status} | Protocol: {data.get('protocol') or 'official'} | Auth: {data.get('auth_mode') or 'unknown'}]"
+        header = (
+            f"[Codex Health: {status} | Protocol: {data.get('protocol') or 'official'} | "
+            f"Auth: {data.get('auth_mode') or 'unknown'}]"
+        )
     elif tool_name == "codex_app_quota":
         p = (data.get("primary") or {}).get("remaining_percent")
         s = (data.get("secondary") or {}).get("remaining_percent")
@@ -379,23 +505,18 @@ def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
         header = f"[Codex Model: {model} | Reasoning: {effort} | Sandbox: {sandbox} | Thread: {thread_id}]"
 
     compact = {k: v for k, v in data.items() if k != "steps"}
-    return f"{header}\n{json.dumps(compact, ensure_ascii=False, separators=(',', ':'))}"
+    return _bound_text_output(f"{header}\n{json.dumps(compact, ensure_ascii=False, separators=(',', ':'))}")
 
 
 def _read_ui_resource(uri: str) -> str:
     uri_map = {
-        CARD_URI: UI_DIST_DIR / "card.html",
-        SIDEBAR_URI: UI_DIST_DIR / "sidebar.html",
-        DASHBOARD_URI: UI_DIST_DIR / "dashboard.html",
+        SIDEBAR_URI: "sidebar",
+        DASHBOARD_URI: "dashboard",
     }
-    target = uri_map.get(uri)
-    if target is None:
+    bundle_name = uri_map.get(uri)
+    if bundle_name is None:
         raise LookupError(f"Unknown UI resource: {uri}")
-    if not target.is_file():
-        raise FileNotFoundError(
-            f"UI bundle not found at {target}. Run `npm run build` in {UI_DIST_DIR.parent}."
-        )
-    return target.read_text(encoding="utf-8")
+    return read_ui_bundle(bundle_name)
 
 
 def _require_str(args: dict[str, Any], key: str) -> str:
@@ -502,7 +623,7 @@ def handle_message(client: CodexAppServerClient, message: dict[str, Any]) -> dic
                     "uri": uri,
                     "mimeType": MIME_MCP_APP,
                     "text": html,
-                    "_meta": {"ui": {"prefersBorder": False}},
+                    "_meta": UI_RESOURCE_META,
                 }
             ]
         }
@@ -536,37 +657,104 @@ def _dispatch_request(client: CodexAppServerClient, message: dict[str, Any]) -> 
     _write_stdout(reply)
 
 
+def _read_bounded_stdin_line() -> tuple[bytes | None, bool]:
+    """Read one line from stdin bounded to MAX_STDIO_LINE_BYTES. Returns (line, oversized)."""
+    raw = sys.stdin.buffer.readline(MAX_STDIO_LINE_BYTES + 1)
+    if not raw:
+        return None, False
+    if len(raw) > MAX_STDIO_LINE_BYTES and not raw.endswith(b"\n"):
+        while True:
+            chunk = sys.stdin.buffer.readline(65536)
+            if not chunk or chunk.endswith(b"\n"):
+                break
+        return b"", True
+    return raw, False
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="codex-mcp",
+        description="Zero-dependency local OpenAI Codex stdio MCP server.",
+    )
+    parser.add_argument("--doctor", action="store_true", help="Run diagnostics and exit.")
+    parser.add_argument("--data-dir", help="Directory for local telemetry and quota cache files.")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    return parser.parse_args(argv)
+
+
 def main(argv: list[str] | None = None) -> int:
-    client = CodexAppServerClient()
-    if "--doctor" in (sys.argv[1:] if argv is None else argv):
-        report = client.run_doctor()
-        print(json.dumps(report, indent=2))
-        return 0 if report["ok"] else 1
+    args = _parse_args(argv)
+    client = CodexAppServerClient(data_dir=args.data_dir)
 
-    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="mcp-worker") as pool:
-        for raw_line in sys.stdin.buffer:
-            line = raw_line.strip()
-            if not line:
-                continue
+    if args.doctor:
+        try:
+            report = client.run_doctor()
+            print(json.dumps(report, indent=2))
+            return 0 if report["ok"] else 1
+        finally:
+            client.shutdown()
+
+    stop_event = threading.Event()
+
+    def _on_signal(_signum: int, _frame: Any) -> None:
+        stop_event.set()
+        client.shutdown()
+
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
             try:
-                message = json.loads(line.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError):
-                _write_stdout(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": None,
-                        "error": {"code": -32700, "message": "Invalid JSON."},
-                    }
-                )
-                continue
+                signal.signal(sig, _on_signal)
+            except (ValueError, OSError):
+                pass
 
-            if not isinstance(message, dict) or "id" not in message:
-                continue
+    try:
+        with (
+            ThreadPoolExecutor(max_workers=4, thread_name_prefix="mcp-task") as task_pool,
+            ThreadPoolExecutor(max_workers=4, thread_name_prefix="mcp-ctrl") as control_pool,
+        ):
+            while not stop_event.is_set():
+                raw_line, oversized = _read_bounded_stdin_line()
+                if raw_line is None:
+                    break
+                if oversized:
+                    _write_stdout(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {
+                                "code": -32600,
+                                "message": f"Request line exceeds {MAX_STDIO_LINE_BYTES} byte limit.",
+                            },
+                        }
+                    )
+                    continue
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    message = json.loads(line.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    _write_stdout(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32700, "message": "Invalid JSON."},
+                        }
+                    )
+                    continue
 
-            if message.get("method") == "tools/call":
-                pool.submit(_dispatch_request, client, message)
-            else:
-                _dispatch_request(client, message)
+                if not isinstance(message, dict) or "id" not in message:
+                    continue
+
+                if message.get("method") == "tools/call":
+                    tool_name = (message.get("params") or {}).get("name")
+                    pool = task_pool if tool_name in _TASK_TOOLS else control_pool
+                    pool.submit(_dispatch_request, client, message)
+                else:
+                    _dispatch_request(client, message)
+    finally:
+        client.shutdown()
     return 0
 
 
