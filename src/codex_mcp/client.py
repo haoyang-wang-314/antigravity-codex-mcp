@@ -1,24 +1,28 @@
-"""Persistent official OpenAI Codex app-server client."""
+"""持久化官方 OpenAI Codex `app-server --stdio` 客户端封装模块。
+
+负责管理 Codex 子进程生命周期、JSON-RPC 请求/事件分发、线程隔离与串行锁、
+同步/异步任务执行、Git 变更审计以及官方订阅配额的 SWR 本地缓存。
+"""
 
 from __future__ import annotations
 
 import atexit
-from collections import deque
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
-from datetime import datetime
 import json
 import os
-from pathlib import Path
-from queue import Empty, Queue
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from typing import Any
 import uuid
+from collections import deque
+from collections.abc import Callable, Generator, Mapping
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+from queue import Empty, Queue
+from typing import Any, Final, cast
 
 from codex_mcp.__version__ import __version__
 from codex_mcp._platform import (
@@ -30,12 +34,16 @@ from codex_mcp._platform import (
     safe_is_file,
     terminate_process_tree,
 )
-from codex_mcp.discovery import find_codex_exe, read_codex_defaults, resolve_launch_command
+from codex_mcp.discovery import CachedModelMetadata, find_codex_exe, read_codex_defaults, resolve_launch_command
 from codex_mcp.git_audit import compute_git_delta, get_git_status_map
-from codex_mcp.telemetry import TelemetryStore, _normalize_token_usage
+from codex_mcp.telemetry import TelemetryStore, TokenUsage, normalize_token_usage
 
+# 回调签名类型别名，避免在方法参数中使用宽泛的 Any
+ProgressCallback = Callable[[str, str | None, str | None, str | None, str, str | None], None]
+MilestoneCallback = Callable[[str, str], None]
 
-_ITEM_LABELS = {
+# Codex 事件项类型到人类可读标签的映射
+_ITEM_LABELS: Final[dict[str, str]] = {
     "commandExecution": "command execution",
     "fileChange": "file changes",
     "reasoning": "reasoning",
@@ -46,11 +54,13 @@ _ITEM_LABELS = {
     "plan": "plan",
 }
 
-MAX_JOBS = 200
-MAX_CONCURRENT_ASYNC_TASKS = 8
-MAX_RPC_LINE_BYTES = 16 * 1024 * 1024
+# 后台任务表保留上限、最大并发后台任务数与单条 JSON-RPC 帧上限（16 MiB）
+MAX_JOBS: Final[int] = 200
+MAX_CONCURRENT_ASYNC_TASKS: Final[int] = 8
+MAX_RPC_LINE_BYTES: Final[int] = 16 * 1024 * 1024
 
-_SAFE_ENV_ALLOWLIST = frozenset(
+# 允许透传给 Codex 子进程的安全配置环境变量白名单
+_SAFE_ENV_ALLOWLIST: Final[frozenset[str]] = frozenset(
     {
         "CODEX_HOME",
         "CODEX_BIN",
@@ -67,7 +77,9 @@ _SAFE_ENV_ALLOWLIST = frozenset(
         "XDG_RUNTIME_DIR",
     }
 )
-_EXACT_SECRET_ENV_KEYS = frozenset(
+
+# 明确剥离的第三方敏感凭据环境变量名，防止泄露到 Codex 子进程
+_EXACT_SECRET_ENV_KEYS: Final[frozenset[str]] = frozenset(
     {
         "GITHUB_TOKEN",
         "GH_TOKEN",
@@ -88,7 +100,9 @@ _EXACT_SECRET_ENV_KEYS = frozenset(
         "MYSQL_PWD",
     }
 )
-_SECRET_ENV_SUFFIXES = (
+
+# 按后缀匹配的敏感凭据环境变量名规则
+_SECRET_ENV_SUFFIXES: Final[tuple[str, ...]] = (
     "_SECRET",
     "_SECRET_KEY",
     "_TOKEN",
@@ -101,7 +115,51 @@ _SECRET_ENV_SUFFIXES = (
 )
 
 
+def _as_dict(value: Any) -> dict[str, Any]:
+    """将动态 JSON 值安全窄化为 `dict[str, Any]`；非字典时返回空字典。"""
+    return cast(dict[str, Any], value) if isinstance(value, dict) else {}
+
+
+def _as_list(value: Any) -> list[Any]:
+    """将动态 JSON 值安全窄化为 `list[Any]`；非列表时返回空列表。"""
+    return cast(list[Any], value) if isinstance(value, list) else []
+
+
+def _as_str(value: Any) -> str | None:
+    """若值为字符串则返回自身，否则返回 `None`。"""
+    return value if isinstance(value, str) else None
+
+
+def _as_int(value: Any, default: int = 0) -> int:
+    """安全将动态 JSON 值转换为整数，失败时回退到 `default`。"""
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, (float, str)):
+        try:
+            return int(value)
+        except ValueError:
+            return default
+    return default
+
+
+def _as_float(value: Any, default: float = 0.0) -> float:
+    """安全将动态 JSON 值转换为浮点数，失败时回退到 `default`。"""
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value)
+        except ValueError:
+            return default
+    return default
+
+
 def _resolve_timeout(explicit: float | None, fallback: float) -> float:
+    """解析任务超时秒数（下限 10 秒），优先级：显式参数 > `CODEX_DEFAULT_TIMEOUT_SEC` > 默认回退值。"""
     if explicit is not None:
         return max(10.0, float(explicit))
     raw = os.environ.get("CODEX_DEFAULT_TIMEOUT_SEC", "").strip()
@@ -116,6 +174,7 @@ def _resolve_timeout(explicit: float | None, fallback: float) -> float:
 
 
 def _normalize_sandbox(value: Any) -> str | None:
+    """将各种写法的沙箱模式（如 `readOnly`、`workspace_write`）统一为标准短横线命名。"""
     if not isinstance(value, str):
         return None
     cleaned = value.strip().lower().replace("_", "-")
@@ -129,6 +188,7 @@ def _normalize_sandbox(value: Any) -> str | None:
 
 
 def _norm_path_for_cmp(path_str: str) -> str:
+    """将路径展开并归一化，用于跨平台（含 Windows 大小写不敏感）路径等价比较。"""
     try:
         resolved = str(Path(path_str).expanduser().resolve())
     except OSError:
@@ -136,16 +196,19 @@ def _norm_path_for_cmp(path_str: str) -> str:
     return os.path.normcase(resolved) if sys.platform == "win32" else resolved
 
 
-_WRAPPER_ENV_KEYS = frozenset(
+# 需要剥离的外层 Python/uv 包装环境变量，避免干扰 Codex 子进程执行的项目命令
+_WRAPPER_ENV_KEYS: Final[frozenset[str]] = frozenset(
     {
         "UV_RUN_RECURSION_DEPTH",
         "VIRTUAL_ENV",
     }
 )
-_PACKAGE_SRC_DIR = _norm_path_for_cmp(str(Path(__file__).resolve().parents[1]))
+# 当前 MCP 包所在的 `src/` 目录，用于从子进程 PYTHONPATH 中剔除自身路径
+_PACKAGE_SRC_DIR: Final[str] = _norm_path_for_cmp(str(Path(__file__).resolve().parents[1]))
 
 
 def _sanitize_pythonpath(value: str) -> str | None:
+    """从 `PYTHONPATH` 中移除本 MCP 服务自身的 `src/` 目录，避免污染子进程 Python 环境。"""
     kept: list[str] = []
     for entry in value.split(os.pathsep):
         cleaned = entry.strip()
@@ -158,6 +221,7 @@ def _sanitize_pythonpath(value: str) -> str | None:
 
 
 def _is_secret_env_key(key: str, *, allow_api_key: bool) -> bool:
+    """判断环境变量名是否属于需要向 Codex 子进程屏蔽的敏感凭据键。"""
     upper = key.upper()
     if upper in {"OPENAI_API_KEY", "CODEX_API_KEY"}:
         return not allow_api_key
@@ -169,6 +233,7 @@ def _is_secret_env_key(key: str, *, allow_api_key: bool) -> bool:
 
 
 def _allowed_roots_from_env() -> list[Path]:
+    """解析 `CODEX_ALLOWED_ROOTS` 环境变量中配置的允许工作目录根路径列表。"""
     raw = os.environ.get("CODEX_ALLOWED_ROOTS", "").strip()
     if not raw:
         return []
@@ -185,6 +250,7 @@ def _allowed_roots_from_env() -> list[Path]:
 
 
 def _normalize_and_validate_cwd(cwd: str) -> str:
+    """解析并校验目标工作目录存在且位于 `CODEX_ALLOWED_ROOTS` 允许范围内。"""
     try:
         resolved = Path(cwd).expanduser().resolve()
     except OSError as exc:
@@ -207,22 +273,26 @@ def _normalize_and_validate_cwd(cwd: str) -> str:
 
 
 class _PendingRequest:
+    """等待 JSON-RPC 响应的单次请求同步句柄。"""
+
     def __init__(self) -> None:
-        self.event = threading.Event()
+        self.event: threading.Event = threading.Event()
         self.response: dict[str, Any] | None = None
 
 
 class CodexAppServerClient:
-    """Thread-safe persistent wrapper around official `codex app-server --stdio`."""
+    """线程安全的官方 `codex app-server --stdio` 长连接客户端封装。"""
 
     def __init__(self, codex_exe: str | None = None, *, data_dir: Path | str | None = None) -> None:
-        self._explicit_exe = codex_exe
+        """初始化客户端状态、线程锁、遥测存储与配额磁盘缓存，并注册退出清理钩子。"""
+        self._explicit_exe: str | None = codex_exe
         self._resolved_exe: str | None = None
         self._proc: subprocess.Popen[str] | None = None
-        self._lifecycle_lock = threading.Lock()
-        self._write_lock = threading.Lock()
-        self._state_lock = threading.Lock()
-        self._next_id = 1
+        # _lifecycle_lock 保护子进程启停；_write_lock 串行化 stdin 写入；_state_lock 保护内存状态表
+        self._lifecycle_lock: threading.Lock = threading.Lock()
+        self._write_lock: threading.Lock = threading.Lock()
+        self._state_lock: threading.Lock = threading.Lock()
+        self._next_id: int = 1
         self._pending: dict[int, _PendingRequest] = {}
         self._thread_queues: dict[str, Queue[dict[str, Any] | None]] = {}
         self._threads: dict[str, dict[str, Any]] = {}
@@ -235,44 +305,49 @@ class CodexAppServerClient:
         self._account: dict[str, Any] = {}
         self._ask_cwd: str | None = None
         self._quota_cache: tuple[float, dict[str, Any]] | None = None
-        self._quota_refreshing = False
-        self.telemetry = TelemetryStore(data_dir=data_dir)
-        self._quota_cache_path = self.telemetry.data_dir / "codex-mcp-quota-cache.json"
+        self._quota_refreshing: bool = False
+        self.telemetry: TelemetryStore = TelemetryStore(data_dir=data_dir)
+        self._quota_cache_path: Path = self.telemetry.data_dir / "codex-mcp-quota-cache.json"
         self._load_quota_disk_cache()
         atexit.register(self.shutdown)
 
     @property
     def codex_exe(self) -> str:
+        """惰性解析并缓存可用的本机 Codex 可执行文件路径。"""
         if not self._resolved_exe or not safe_is_file(self._resolved_exe):
             self._resolved_exe = find_codex_exe(self._explicit_exe)
         return self._resolved_exe
 
     def _get_ask_cwd(self) -> str:
+        """为未指定 `cwd` 的只读问答分配一个独立的空临时目录，避免意外读取当前工作区。"""
         if self._ask_cwd and safe_is_dir(self._ask_cwd):
             return self._ask_cwd
         self._ask_cwd = str(Path(tempfile.mkdtemp(prefix="codex-mcp-ask-")).resolve())
         return self._ask_cwd
 
     def _allow_api_key(self) -> bool:
+        """判断是否显式开启了 `CODEX_ALLOW_API_KEY` 以允许 API Key 计费模式。"""
         return os.environ.get("CODEX_ALLOW_API_KEY", "").strip().lower() in {"1", "true", "yes"}
 
     def _build_env(self) -> dict[str, str]:
+        """构造传给 Codex 子进程的最小安全环境变量表，剥离敏感凭据与外层虚拟环境污染。"""
         allow_api_key = self._allow_api_key()
         env: dict[str, str] = {}
-        for k, v in os.environ.items():
-            upper = k.upper()
-            if upper in _WRAPPER_ENV_KEYS or _is_secret_env_key(k, allow_api_key=allow_api_key):
+        for key, value in os.environ.items():
+            upper = key.upper()
+            if upper in _WRAPPER_ENV_KEYS or _is_secret_env_key(key, allow_api_key=allow_api_key):
                 continue
             if upper == "PYTHONPATH":
-                cleaned = _sanitize_pythonpath(v)
+                cleaned = _sanitize_pythonpath(value)
                 if cleaned is None:
                     continue
-                env[k] = cleaned
+                env[key] = cleaned
                 continue
-            env[k] = v
+            env[key] = value
         return env
 
     def _send_json(self, payload: dict[str, Any]) -> None:
+        """向 `codex app-server` 的标准输入写入一行 JSON-RPC 消息。"""
         line = json.dumps(payload, ensure_ascii=True)
         with self._write_lock:
             proc = self._proc
@@ -285,6 +360,7 @@ class CodexAppServerClient:
                 raise self._app_server_error("Codex app-server connection closed while writing.") from exc
 
     def _app_server_error(self, message: str, stderr_tail: deque[str] | None = None) -> RuntimeError:
+        """构造包含近期 stderr 尾部日志的 `RuntimeError`，便于排查子进程异常退出。"""
         with self._state_lock:
             tail = "\n".join(self._stderr_tail if stderr_tail is None else stderr_tail)
         if tail:
@@ -292,6 +368,7 @@ class CodexAppServerClient:
         return RuntimeError(message)
 
     def _read_stderr(self, proc: subprocess.Popen[str], tail: deque[str]) -> None:
+        """后台守护线程：持续消费子进程 stderr 并保留最近 60 行日志。"""
         assert proc.stderr is not None
         with proc.stderr:
             for line in proc.stderr:
@@ -299,6 +376,7 @@ class CodexAppServerClient:
                     tail.append(line.rstrip())
 
     def _reader_loop(self, proc: subprocess.Popen[str], stderr_thread: threading.Thread) -> None:
+        """后台读取线程：解析子进程 stdout 上的 JSON-RPC 响应与通知，并按 `threadId` 路由。"""
         try:
             assert proc.stdout is not None
             while True:
@@ -306,7 +384,7 @@ class CodexAppServerClient:
                 if not raw_line:
                     break
                 if len(raw_line) > MAX_RPC_LINE_BYTES and not raw_line.endswith("\n"):
-                    # Drain oversized frame without buffering unbounded memory
+                    # 丢弃超长异常帧，防止无界内存缓冲导致 OOM
                     while True:
                         chunk = proc.stdout.readline(65536)
                         if not chunk or chunk.endswith("\n"):
@@ -318,10 +396,14 @@ class CodexAppServerClient:
                 if not raw_line:
                     continue
                 try:
-                    event = json.loads(raw_line)
+                    decoded: Any = json.loads(raw_line)
                 except ValueError:
                     continue
+                if not isinstance(decoded, dict):
+                    continue
+                event = cast(dict[str, Any], decoded)
 
+                # 明确拒绝服务端反向发起的 RPC 请求（客户端不开放服务端回调工具）
                 if "method" in event and "id" in event:
                     try:
                         self._send_json(
@@ -337,17 +419,20 @@ class CodexAppServerClient:
                         break
                     continue
 
+                # 匹配客户端主动发出的请求响应并唤醒等待线程
                 if "id" in event and "method" not in event:
                     req_id = event["id"]
-                    with self._state_lock:
-                        pending = self._pending.get(req_id)
-                    if pending is not None:
-                        pending.response = event
-                        pending.event.set()
+                    if isinstance(req_id, int):
+                        with self._state_lock:
+                            pending = self._pending.get(req_id)
+                        if pending is not None:
+                            pending.response = event
+                            pending.event.set()
                     continue
 
-                params = event.get("params") or {}
-                thread_id = params.get("threadId")
+                # 将流式通知事件路由到对应 thread 的阻塞队列
+                params = _as_dict(event.get("params"))
+                thread_id = _as_str(params.get("threadId"))
                 if thread_id:
                     with self._state_lock:
                         queue = self._thread_queues.get(thread_id)
@@ -360,12 +445,14 @@ class CodexAppServerClient:
                     self._notify_disconnected_locked()
 
     def _notify_disconnected_locked(self) -> None:
+        """在持有状态锁时通知所有等待中的请求与线程事件队列：子进程连接已断开。"""
         for pending in self._pending.values():
             pending.event.set()
         for queue in self._thread_queues.values():
             queue.put(None)
 
     def _request(self, method: str, params: dict[str, Any], timeout_sec: float = 30.0) -> dict[str, Any]:
+        """向 `codex app-server` 发送同步 JSON-RPC 请求并等待结果或超时。"""
         with self._state_lock:
             req_id = self._next_id
             self._next_id += 1
@@ -380,20 +467,23 @@ class CodexAppServerClient:
             if pending.response is None:
                 raise self._app_server_error(f"Codex app-server closed while waiting for {method}.", stderr_tail)
             if "error" in pending.response:
-                err = pending.response["error"]
-                raise RuntimeError(f"Codex {method} failed: {err.get('message', err)}")
-            return pending.response.get("result") or {}
+                err_raw = pending.response["error"]
+                err_msg = _as_dict(err_raw).get("message", err_raw) if isinstance(err_raw, dict) else err_raw
+                raise RuntimeError(f"Codex {method} failed: {err_msg}")
+            return _as_dict(pending.response.get("result"))
         finally:
             with self._state_lock:
                 self._pending.pop(req_id, None)
 
     def ensure_started(self) -> None:
+        """确保 `codex app-server` 子进程已启动且处于存活状态。"""
         with self._lifecycle_lock:
             if self._proc is not None and self._proc.poll() is None:
                 return
             self._start_locked()
 
     def _start_locked(self) -> None:
+        """在持有生命周期锁时拉起 `codex app-server --stdio` 并完成握手与账号鉴权校验。"""
         self._terminate_proc_locked()
         with self._state_lock:
             self._clear_threads_locked()
@@ -434,11 +524,12 @@ class CodexAppServerClient:
                 {"clientInfo": {"name": "codex_mcp", "version": __version__}},
                 timeout_sec=20.0,
             )
-            self._user_agent = init_res.get("userAgent")
+            self._user_agent = _as_str(init_res.get("userAgent"))
             self._send_json({"method": "initialized"})
 
+            # 默认强制要求官方 ChatGPT 登录态，防止意外消耗付费 API Key 余额
             acct_res = self._request("account/read", {"refreshToken": False}, timeout_sec=15.0)
-            account = acct_res.get("account") or {}
+            account = _as_dict(acct_res.get("account"))
             if not self._allow_api_key() and account.get("type") != "chatgpt":
                 raise RuntimeError(
                     "Codex app-server did not report an active ChatGPT login. Run `codex login` first."
@@ -450,6 +541,7 @@ class CodexAppServerClient:
             raise self._app_server_error(message) from exc
 
     def _terminate_proc_locked(self) -> None:
+        """在持有生命周期锁时终止子进程树、唤醒阻塞调用并关闭管道句柄。"""
         with self._state_lock:
             proc = self._proc
             self._proc = None
@@ -471,6 +563,7 @@ class CodexAppServerClient:
                         pass
 
     def shutdown(self) -> None:
+        """关闭 `codex app-server` 子进程、清空会话缓存并回收临时只读问答目录。"""
         with self._lifecycle_lock:
             self._terminate_proc_locked()
             with self._state_lock:
@@ -480,34 +573,49 @@ class CodexAppServerClient:
             self._ask_cwd = None
 
     def list_models(self) -> dict[str, Any]:
+        """查询当前账号可用的官方模型列表，并与本地缓存元数据合并返回。"""
         self.ensure_started()
         defaults = read_codex_defaults()
         live = self._request("model/list", {}, timeout_sec=15.0)
-        cached = defaults.get("cached_models") or {}
+        cached: dict[str, CachedModelMetadata] = defaults["cached_models"]
 
         models: list[dict[str, Any]] = []
-        for entry in live.get("data") or []:
-            model_id = entry.get("id") or entry.get("model")
+        for raw_entry in _as_list(live.get("data")):
+            entry = _as_dict(raw_entry)
+            model_id = _as_str(entry.get("id")) or _as_str(entry.get("model"))
             if not model_id:
                 continue
-            cache_meta = cached.get(model_id) or {}
-            supported = cache_meta.get("supported_reasoning_levels") or [
-                lvl.get("effort")
-                for lvl in (entry.get("supportedReasoningEfforts") or [])
-                if lvl.get("effort")
-            ]
+            cache_meta = cached.get(model_id)
+            supported: list[str]
+            if cache_meta and cache_meta["supported_reasoning_levels"]:
+                supported = list(cache_meta["supported_reasoning_levels"])
+            else:
+                supported = []
+                for raw_lvl in _as_list(entry.get("supportedReasoningEfforts")):
+                    effort = _as_str(_as_dict(raw_lvl).get("effort"))
+                    if effort:
+                        supported.append(effort)
+
             models.append(
                 {
                     "id": model_id,
-                    "display_name": entry.get("displayName") or cache_meta.get("display_name") or model_id,
-                    "description": entry.get("description") or cache_meta.get("description") or "",
+                    "display_name": (
+                        _as_str(entry.get("displayName"))
+                        or (cache_meta["display_name"] if cache_meta else None)
+                        or model_id
+                    ),
+                    "description": (
+                        _as_str(entry.get("description"))
+                        or (cache_meta["description"] if cache_meta else None)
+                        or ""
+                    ),
                     "default_reasoning_effort": (
-                        entry.get("defaultReasoningEffort")
-                        or cache_meta.get("default_reasoning_level")
+                        _as_str(entry.get("defaultReasoningEffort"))
+                        or (cache_meta["default_reasoning_level"] if cache_meta else None)
                     ),
                     "supported_reasoning_efforts": supported,
                     "is_cli_default": bool(entry.get("isDefault")),
-                    "is_configured_default": model_id == defaults.get("default_model"),
+                    "is_configured_default": model_id == defaults["default_model"],
                 }
             )
 
@@ -518,12 +626,13 @@ class CodexAppServerClient:
                 "type": self._account.get("type"),
                 "plan_type": self._account.get("planType"),
             },
-            "configured_default_model": defaults.get("default_model"),
-            "configured_default_reasoning_effort": defaults.get("default_reasoning_effort"),
+            "configured_default_model": defaults["default_model"],
+            "configured_default_reasoning_effort": defaults["default_reasoning_effort"],
             "models": models,
         }
 
     def run_doctor(self) -> dict[str, Any]:
+        """执行端到端环境自检（Python 版本、UI 资源包、Codex 可执行文件、登录态与模型列表）。"""
         defaults = read_codex_defaults()
         allow_api_key = self._allow_api_key()
         bundles = inspect_ui_bundles()
@@ -540,17 +649,18 @@ class CodexAppServerClient:
             "codex_exe": None,
             "user_agent": None,
             "account": {},
-            "configured_default_model": defaults.get("default_model"),
-            "configured_default_reasoning_effort": defaults.get("default_reasoning_effort"),
+            "configured_default_model": defaults["default_model"],
+            "configured_default_reasoning_effort": defaults["default_reasoning_effort"],
             "model_count": 0,
             "ui_bundles": bundles,
         }
         errors: list[str] = []
-        if sys.version_info < (3, 11):
+        py_ver = (sys.version_info.major, sys.version_info.minor)
+        if py_ver < (3, 11):
             errors.append("Python 3.11 or newer is required.")
 
         for info in bundles.values():
-            if not info.get("size_bytes"):
+            if not info["size_bytes"]:
                 errors.append(f"UI bundle is missing or empty: {info['path']}")
 
         try:
@@ -559,8 +669,8 @@ class CodexAppServerClient:
             models = self.list_models()
             for key in ("user_agent", "account", "configured_default_model", "configured_default_reasoning_effort"):
                 report[key] = models[key]
-            report["model_count"] = len(models["models"])
-            acct_type = (report["account"] or {}).get("type")
+            report["model_count"] = len(_as_list(models.get("models")))
+            acct_type = _as_dict(report.get("account")).get("type")
             if acct_type == "chatgpt":
                 report["auth_mode"] = "chatgpt_official"
             elif allow_api_key:
@@ -574,7 +684,8 @@ class CodexAppServerClient:
         return report
 
     @contextmanager
-    def _thread_turn_lock(self, thread_id: str | None) -> Iterator[None]:
+    def _thread_turn_lock(self, thread_id: str | None) -> Generator[None, None, None]:
+        """按 `thread_id` 提供串行化互斥锁，避免同一 Codex 会话并发运行多个 turn 导致状态错乱。"""
         if not thread_id:
             yield
             return
@@ -595,6 +706,7 @@ class CodexAppServerClient:
                         self._thread_locks.pop(thread_id, None)
 
     def _clear_threads_locked(self) -> None:
+        """在持有状态锁时清空会话元数据，并回收当前无等待者的线程锁。"""
         self._threads.clear()
         for thread_id in self._thread_locks.keys() - self._thread_lock_users.keys():
             del self._thread_locks[thread_id]
@@ -608,6 +720,7 @@ class CodexAppServerClient:
         requested_sandbox: str,
         requested_cwd: str,
     ) -> None:
+        """校验复用会话时的沙箱权限与工作目录是否严格一致，防止跨沙箱提权或越界复用。"""
         norm_requested_sandbox = _normalize_sandbox(requested_sandbox)
         norm_recorded_sandbox = _normalize_sandbox(recorded_sandbox)
         if norm_recorded_sandbox is None or norm_recorded_sandbox != norm_requested_sandbox:
@@ -630,6 +743,7 @@ class CodexAppServerClient:
         reasoning_effort: str | None,
         thread_id: str | None,
     ) -> tuple[str, dict[str, Any]]:
+        """新建或恢复 Codex 会话线程，并在复用时强制校验沙箱与工作目录绑定关系。"""
         norm_sandbox = _normalize_sandbox(sandbox) or sandbox
         if thread_id:
             with self._state_lock:
@@ -637,8 +751,8 @@ class CodexAppServerClient:
             if tracked is not None:
                 self._validate_thread_binding(
                     thread_id=thread_id,
-                    recorded_sandbox=tracked.get("sandbox"),
-                    recorded_cwd=tracked.get("cwd"),
+                    recorded_sandbox=_as_str(tracked.get("sandbox")),
+                    recorded_cwd=_as_str(tracked.get("cwd")),
                     requested_sandbox=norm_sandbox,
                     requested_cwd=cwd,
                 )
@@ -652,8 +766,8 @@ class CodexAppServerClient:
                 ) from exc
 
             raw_sb = resumed.get("sandbox")
-            resumed_sandbox = _normalize_sandbox(raw_sb.get("type") if isinstance(raw_sb, dict) else raw_sb)
-            resumed_cwd = resumed.get("cwd")
+            resumed_sandbox = _normalize_sandbox(_as_dict(raw_sb).get("type") if isinstance(raw_sb, dict) else raw_sb)
+            resumed_cwd = _as_str(resumed.get("cwd"))
             self._validate_thread_binding(
                 thread_id=thread_id,
                 recorded_sandbox=resumed_sandbox,
@@ -662,11 +776,11 @@ class CodexAppServerClient:
                 requested_cwd=cwd,
             )
 
-            meta = {
+            meta: dict[str, Any] = {
                 "thread_id": thread_id,
-                "model": resumed.get("model"),
-                "reasoning_effort": resumed.get("reasoningEffort"),
-                "model_provider": resumed.get("modelProvider"),
+                "model": _as_str(resumed.get("model")),
+                "reasoning_effort": _as_str(resumed.get("reasoningEffort")),
+                "model_provider": _as_str(resumed.get("modelProvider")),
                 "sandbox": resumed_sandbox,
                 "cwd": str(Path(resumed_cwd).expanduser().resolve()) if resumed_cwd else cwd,
                 "created_at": time.time(),
@@ -689,19 +803,21 @@ class CodexAppServerClient:
             params["config"] = {"model_reasoning_effort": reasoning_effort}
 
         started = self._request("thread/start", params, timeout_sec=20.0)
-        new_tid = (started.get("thread") or {}).get("id")
+        new_tid = _as_str(_as_dict(started.get("thread")).get("id"))
         if not new_tid:
             raise RuntimeError("Codex thread/start did not return a thread id.")
 
         raw_sb = started.get("sandbox")
-        started_sandbox = _normalize_sandbox(raw_sb.get("type") if isinstance(raw_sb, dict) else raw_sb) or norm_sandbox
-        started_cwd = started.get("cwd") or cwd
+        started_sandbox = (
+            _normalize_sandbox(_as_dict(raw_sb).get("type") if isinstance(raw_sb, dict) else raw_sb) or norm_sandbox
+        )
+        started_cwd = _as_str(started.get("cwd")) or cwd
 
         meta = {
             "thread_id": new_tid,
-            "model": started.get("model"),
-            "reasoning_effort": started.get("reasoningEffort"),
-            "model_provider": started.get("modelProvider"),
+            "model": _as_str(started.get("model")),
+            "reasoning_effort": _as_str(started.get("reasoningEffort")),
+            "model_provider": _as_str(started.get("modelProvider")),
             "sandbox": started_sandbox,
             "cwd": started_cwd,
             "created_at": time.time(),
@@ -722,10 +838,11 @@ class CodexAppServerClient:
         reasoning_effort: str | None = None,
         thread_id: str | None = None,
         timeout_sec: float = 180.0,
-        progress_cb: Any = None,
-        milestone_cb: Any = None,
+        progress_cb: ProgressCallback | None = None,
+        milestone_cb: MilestoneCallback | None = None,
         cancel_check: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
+        """准备会话线程并在线程级互斥锁保护下执行一次完整对话轮次（turn）。"""
         if not safe_is_dir(cwd):
             raise ValueError(f"Working directory does not exist: {cwd}")
         if cancel_check and cancel_check():
@@ -741,6 +858,7 @@ class CodexAppServerClient:
             thread_id=thread_id,
         )
 
+        # 若调用方传入了已有 thread_id，外层已持有该线程锁；新建线程则在此处加锁
         with self._thread_turn_lock(tid if not thread_id else None):
             return self._run_turn(
                 tid,
@@ -768,12 +886,13 @@ class CodexAppServerClient:
         reasoning_effort: str | None,
         timeout_sec: float,
         t0: float,
-        progress_cb: Any,
-        milestone_cb: Any,
+        progress_cb: ProgressCallback | None,
+        milestone_cb: MilestoneCallback | None,
         cancel_check: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
-        effective_model = model or meta.get("model")
-        effective_effort = reasoning_effort or meta.get("reasoning_effort")
+        """发起 `turn/start` 并消费流式事件，直到收到 `turn/completed`、超时或任务被取消。"""
+        effective_model = model or _as_str(meta.get("model"))
+        effective_effort = reasoning_effort or _as_str(meta.get("reasoning_effort"))
 
         event_queue: Queue[dict[str, Any] | None] = Queue()
         with self._state_lock:
@@ -781,7 +900,7 @@ class CodexAppServerClient:
             stderr_tail = self._stderr_tail
 
         turn_id: str | None = None
-        token_usage: dict[str, int] | None = None
+        token_usage: TokenUsage | None = None
         try:
             if progress_cb:
                 progress_cb(tid, None, effective_model, effective_effort, "inProgress", "thread ready")
@@ -798,7 +917,7 @@ class CodexAppServerClient:
                 turn_params["effort"] = reasoning_effort
 
             turn_res = self._request("turn/start", turn_params, timeout_sec=20.0)
-            turn_id = (turn_res.get("turn") or {}).get("id")
+            turn_id = _as_str(_as_dict(turn_res.get("turn")).get("id"))
             if progress_cb:
                 progress_cb(tid, turn_id, effective_model, effective_effort, "inProgress", "running")
             if cancel_check and cancel_check():
@@ -807,6 +926,7 @@ class CodexAppServerClient:
 
             final_messages: list[str] = []
             all_messages: list[str] = []
+            # 同时实施“无进展空闲超时”与“总时长硬上限（至少 1 小时）”双层保护
             idle_timeout = max(10.0, float(timeout_sec))
             hard_cap = max(idle_timeout * 3.0, 3600.0)
             turn_started = time.monotonic()
@@ -831,6 +951,7 @@ class CodexAppServerClient:
                     )
                     raise RuntimeError(f"{reason} (thread_id={tid}, last_step={last_step}).")
 
+                # 支持取消的任务按 250ms 切片轮询取消标记，保持快速响应
                 wait_slice = min(remaining, 0.25) if cancel_check else remaining
                 try:
                     event = event_queue.get(timeout=wait_slice)
@@ -852,28 +973,34 @@ class CodexAppServerClient:
                 if event is None:
                     raise self._app_server_error("Codex app-server connection closed during turn.", stderr_tail)
 
-                method = event.get("method")
-                params = event.get("params") or {}
-                if turn_id and params.get("turnId", turn_id) != turn_id:
+                method = _as_str(event.get("method"))
+                params = _as_dict(event.get("params"))
+                event_turn_id = _as_str(params.get("turnId")) or turn_id
+                if turn_id and event_turn_id != turn_id:
                     continue
-                item = params.get("item") or {}
+                item = _as_dict(params.get("item"))
 
                 if method == "thread/tokenUsage/updated":
                     last_activity = time.monotonic()
-                    tu = params.get("tokenUsage") or {}
-                    normalized = _normalize_token_usage(tu.get("last") or tu.get("total"))
+                    tu = _as_dict(params.get("tokenUsage"))
+                    raw_usage = tu.get("last") or tu.get("total")
+                    normalized = (
+                        normalize_token_usage(cast(Mapping[str, Any], raw_usage))
+                        if isinstance(raw_usage, Mapping)
+                        else None
+                    )
                     if normalized is not None:
                         token_usage = normalized
                 elif method in {"item/started", "item/completed"}:
                     last_activity = time.monotonic()
-                    kind = item.get("type")
+                    kind = _as_str(item.get("type"))
                     if not kind:
                         continue
                     completed = method == "item/completed"
                     item_label = _ITEM_LABELS.get(kind, kind)
                     label = f"{'Completed' if completed else 'Started'} {item_label}"
                     if completed and kind == "agentMessage":
-                        text = item.get("text") or ""
+                        text = _as_str(item.get("text")) or ""
                         if text:
                             all_messages.append(text)
                             if item.get("phase") == "final_answer":
@@ -885,10 +1012,11 @@ class CodexAppServerClient:
                     if milestone_cb:
                         milestone_cb(kind, label)
                 elif method == "turn/completed":
-                    turn = params.get("turn") or {}
-                    if turn_id and turn.get("id") and turn.get("id") != turn_id:
+                    turn = _as_dict(params.get("turn"))
+                    completed_turn_id = _as_str(turn.get("id"))
+                    if turn_id and completed_turn_id and completed_turn_id != turn_id:
                         continue
-                    status = turn.get("status")
+                    status = _as_str(turn.get("status"))
                     if status != "completed":
                         err = turn.get("error") or status
                         raise RuntimeError(f"Codex turn did not complete cleanly: {err}")
@@ -902,12 +1030,12 @@ class CodexAppServerClient:
                             self._threads[tid]["model"] = effective_model
                             self._threads[tid]["reasoning_effort"] = effective_effort
                             self._threads[tid]["last_used"] = time.time()
-                            self._threads[tid]["turn_count"] = self._threads[tid].get("turn_count", 0) + 1
+                            self._threads[tid]["turn_count"] = _as_int(self._threads[tid].get("turn_count")) + 1
 
                     return {
                         "status": "completed",
                         "thread_id": tid,
-                        "turn_id": turn.get("id") or turn_id,
+                        "turn_id": completed_turn_id or turn_id,
                         "model": effective_model,
                         "reasoning_effort": effective_effort,
                         "sandbox": _normalize_sandbox(meta.get("sandbox")) or sandbox,
@@ -922,6 +1050,7 @@ class CodexAppServerClient:
                     self._thread_queues.pop(tid)
 
     def _try_interrupt(self, thread_id: str, turn_id: str | None) -> None:
+        """尽力向子进程发送 `turn/interrupt` 中断当前轮次，忽略非致命通讯异常。"""
         if not turn_id:
             return
         try:
@@ -939,13 +1068,14 @@ class CodexAppServerClient:
         cwd: str | None = None,
         timeout_sec: float | None = None,
     ) -> dict[str, Any]:
+        """在严格 `read-only` 沙箱中同步向 Codex 提问，并记录遥测数据。"""
         effective_timeout = _resolve_timeout(timeout_sec, 600.0)
         target_cwd = _normalize_and_validate_cwd(cwd) if cwd else self._get_ask_cwd()
         defaults = read_codex_defaults()
         call_id = self.telemetry.start_call(
             tool="codex_ask",
-            model=model or defaults.get("default_model"),
-            reasoning_effort=reasoning_effort or defaults.get("default_reasoning_effort"),
+            model=model or defaults["default_model"],
+            reasoning_effort=reasoning_effort or defaults["default_reasoning_effort"],
             sandbox="read-only",
             cwd=target_cwd,
             prompt=prompt,
@@ -953,7 +1083,14 @@ class CodexAppServerClient:
         )
         t0 = time.monotonic()
 
-        def _on_progress(tid: str, _turn_id: str | None, m: str | None, e: str | None, _st: str, note: str | None) -> None:
+        def _on_progress(
+            tid: str,
+            _turn_id: str | None,
+            m: str | None,
+            e: str | None,
+            _st: str,
+            note: str | None,
+        ) -> None:
             self.telemetry.update_call(call_id, thread_id=tid, model=m, reasoning_effort=e, progress_note=note)
 
         try:
@@ -969,17 +1106,19 @@ class CodexAppServerClient:
                     progress_cb=_on_progress,
                     milestone_cb=lambda kind, label: self.telemetry.record_step(call_id, kind, label),
                 )
+            raw_usage = res.get("token_usage")
+            usage = cast(TokenUsage, raw_usage) if isinstance(raw_usage, dict) else None
             self.telemetry.finish_call(
                 call_id,
                 status="completed",
-                model=res.get("model"),
-                reasoning_effort=res.get("reasoning_effort"),
-                sandbox=res.get("sandbox"),
-                cwd=res.get("cwd"),
-                thread_id=res.get("thread_id"),
-                duration_ms=res.get("duration_ms", 0),
-                token_usage=res.get("token_usage"),
-                summary_preview=res.get("text", ""),
+                model=_as_str(res.get("model")),
+                reasoning_effort=_as_str(res.get("reasoning_effort")),
+                sandbox=_as_str(res.get("sandbox")),
+                cwd=_as_str(res.get("cwd")),
+                thread_id=_as_str(res.get("thread_id")),
+                duration_ms=_as_int(res.get("duration_ms")),
+                token_usage=usage,
+                summary_preview=_as_str(res.get("text")) or "",
             )
             return res
         except Exception as exc:
@@ -1001,12 +1140,13 @@ class CodexAppServerClient:
         sandbox: str = "workspace-write",
         thread_id: str | None = None,
         timeout_sec: float | None = None,
-        progress_cb: Any = None,
-        milestone_cb: Any = None,
+        progress_cb: ProgressCallback | None = None,
+        milestone_cb: MilestoneCallback | None = None,
         _telemetry_tool: str = "codex_run_task",
         _job_id: str | None = None,
         _cancel_check: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
+        """在指定工作目录同步执行编程任务，并在前后执行 Git 文件变更快照审计。"""
         if sandbox not in {"read-only", "workspace-write"}:
             raise ValueError("sandbox must be 'read-only' or 'workspace-write'.")
         normalized_cwd = _normalize_and_validate_cwd(cwd)
@@ -1015,8 +1155,8 @@ class CodexAppServerClient:
         defaults = read_codex_defaults()
         call_id = self.telemetry.start_call(
             tool=_telemetry_tool,
-            model=model or defaults.get("default_model"),
-            reasoning_effort=reasoning_effort or defaults.get("default_reasoning_effort"),
+            model=model or defaults["default_model"],
+            reasoning_effort=reasoning_effort or defaults["default_reasoning_effort"],
             sandbox=sandbox,
             cwd=normalized_cwd,
             prompt=prompt,
@@ -1025,7 +1165,14 @@ class CodexAppServerClient:
         )
         t0 = time.monotonic()
 
-        def _combined_progress(tid: str, turn_id: str | None, m: str | None, e: str | None, st: str, note: str | None) -> None:
+        def _combined_progress(
+            tid: str,
+            turn_id: str | None,
+            m: str | None,
+            e: str | None,
+            st: str,
+            note: str | None,
+        ) -> None:
             self.telemetry.update_call(call_id, thread_id=tid, model=m, reasoning_effort=e, progress_note=note)
             if progress_cb:
                 progress_cb(tid, turn_id, m, e, st, note)
@@ -1050,20 +1197,23 @@ class CodexAppServerClient:
                     milestone_cb=_combined_milestone,
                     cancel_check=_cancel_check,
                 )
-                result.update(compute_git_delta(normalized_cwd, before_map))
+                delta = compute_git_delta(normalized_cwd, before_map)
+                result.update(delta)
+            raw_usage = result.get("token_usage")
+            usage = cast(TokenUsage, raw_usage) if isinstance(raw_usage, dict) else None
             self.telemetry.finish_call(
                 call_id,
                 status="completed",
-                model=result.get("model"),
-                reasoning_effort=result.get("reasoning_effort"),
-                sandbox=result.get("sandbox"),
-                cwd=result.get("cwd"),
-                thread_id=result.get("thread_id"),
-                duration_ms=result.get("duration_ms", 0),
-                token_usage=result.get("token_usage"),
-                summary_preview=result.get("text", ""),
-                changed_files=result.get("changed_files"),
-                diff_stat=result.get("diff_stat", ""),
+                model=_as_str(result.get("model")),
+                reasoning_effort=_as_str(result.get("reasoning_effort")),
+                sandbox=_as_str(result.get("sandbox")),
+                cwd=_as_str(result.get("cwd")),
+                thread_id=_as_str(result.get("thread_id")),
+                duration_ms=_as_int(result.get("duration_ms")),
+                token_usage=usage,
+                summary_preview=_as_str(result.get("text")) or "",
+                changed_files=delta["changed_files"],
+                diff_stat=delta["diff_stat"],
             )
             return result
         except Exception as exc:
@@ -1077,11 +1227,13 @@ class CodexAppServerClient:
             raise
 
     def _is_job_cancelled(self, job_id: str) -> bool:
+        """检查指定后台异步任务是否已收到取消请求或进入取消态。"""
         with self._state_lock:
             job = self._jobs.get(job_id)
             return bool(job and (job.get("cancel_requested") or job.get("status") == "cancelled"))
 
     def _evict_completed_jobs_locked(self) -> None:
+        """在持有状态锁时淘汰最老的已完成后台任务，将总条目数控制在 `MAX_JOBS` 以内。"""
         if len(self._jobs) < MAX_JOBS:
             return
         for old_id in list(self._jobs.keys()):
@@ -1101,16 +1253,18 @@ class CodexAppServerClient:
         thread_id: str | None = None,
         timeout_sec: float | None = None,
     ) -> dict[str, Any]:
+        """在后台守护线程异步启动 Codex 长任务，立即返回可供轮询的 `job_id` 初始快照。"""
         if sandbox not in {"read-only", "workspace-write"}:
             raise ValueError("sandbox must be 'read-only' or 'workspace-write'.")
         normalized_cwd = _normalize_and_validate_cwd(cwd)
         effective_timeout = _resolve_timeout(timeout_sec, 1800.0)
 
         defaults = read_codex_defaults()
-        expected_model = model or defaults.get("default_model")
-        expected_effort = reasoning_effort or defaults.get("default_reasoning_effort")
+        expected_model = model or defaults["default_model"]
+        expected_effort = reasoning_effort or defaults["default_reasoning_effort"]
         job_id = uuid.uuid4().hex[:10]
 
+        steps: list[dict[str, str]] = []
         job: dict[str, Any] = {
             "job_id": job_id,
             "status": "running",
@@ -1123,7 +1277,7 @@ class CodexAppServerClient:
             "turn_id": None,
             "started_at": time.monotonic(),
             "progress_note": "starting",
-            "steps": [],
+            "steps": steps,
             "result": None,
             "error": None,
         }
@@ -1137,7 +1291,14 @@ class CodexAppServerClient:
             self._evict_completed_jobs_locked()
             self._jobs[job_id] = job
 
-        def _on_progress(tid: str, turn_id: str | None, m: str | None, e: str | None, st: str, note: str | None) -> None:
+        def _on_progress(
+            tid: str,
+            turn_id: str | None,
+            m: str | None,
+            e: str | None,
+            _st: str,
+            note: str | None,
+        ) -> None:
             with self._state_lock:
                 j = self._jobs.get(job_id)
                 if not j:
@@ -1157,11 +1318,11 @@ class CodexAppServerClient:
                 j = self._jobs.get(job_id)
                 if not j:
                     return
-                steps: list[dict[str, str]] = j["steps"]
-                steps.append(
+                job_steps = cast(list[dict[str, str]], j["steps"])
+                job_steps.append(
                     {"ts": datetime.now().astimezone().isoformat(timespec="seconds"), "kind": kind, "label": label}
                 )
-                del steps[:-12]
+                del job_steps[:-12]
 
         def _worker() -> None:
             try:
@@ -1209,23 +1370,28 @@ class CodexAppServerClient:
         }
 
     def task_status(self, job_id: str) -> dict[str, Any]:
+        """查询指定后台异步任务的实时状态、已耗时、执行步骤与最终结果。"""
         with self._state_lock:
             job = self._jobs.get(job_id)
             if not job:
                 raise ValueError(f"Unknown job_id: {job_id}")
             snapshot = dict(job)
-            snapshot["steps"] = [dict(s) for s in job.get("steps") or []]
+            snapshot["steps"] = [
+                dict(cast(dict[str, Any], step)) for step in _as_list(job.get("steps")) if isinstance(step, dict)
+            ]
         snapshot.pop("cancel_requested", None)
-        snapshot["elapsed_ms"] = int((time.monotonic() - snapshot.pop("started_at")) * 1000)
+        started_at = _as_float(snapshot.pop("started_at", None), time.monotonic())
+        snapshot["elapsed_ms"] = int((time.monotonic() - started_at) * 1000)
         return snapshot
 
     def cancel_task(self, job_id: str) -> dict[str, Any]:
+        """取消正在运行的后台异步任务，并在已知 `turn_id` 时立即向 Codex 发送中断指令。"""
         with self._state_lock:
             job = self._jobs.get(job_id)
             if not job:
                 raise ValueError(f"Unknown job_id: {job_id}")
-            tid = job.get("thread_id")
-            turn_id = job.get("turn_id")
+            tid = _as_str(job.get("thread_id"))
+            turn_id = _as_str(job.get("turn_id"))
             if job["status"] == "running":
                 job["status"] = "cancelled"
                 job["cancel_requested"] = True
@@ -1235,6 +1401,7 @@ class CodexAppServerClient:
         return self.task_status(job_id)
 
     def manage_threads(self, action: str, thread_id: str | None = None) -> dict[str, Any]:
+        """管理已跟踪的 Codex 会话线程：支持 `list`（列出）、`close`（移除单个）与 `reset`（重启进程）。"""
         if action == "list":
             with self._state_lock:
                 threads = [dict(v) for v in self._threads.values()]
@@ -1264,19 +1431,22 @@ class CodexAppServerClient:
         raise ValueError("action must be one of: 'list', 'close', 'reset'.")
 
     def get_telemetry(self, limit: int = 50) -> dict[str, Any]:
+        """读取遥测统计快照并附带当前缓存的官方配额信息。"""
         defaults = read_codex_defaults()
         exe_path: str | None = None
         try:
             exe_path = self.codex_exe
         except FileNotFoundError:
             exe_path = None
-        snap = self.telemetry.get_snapshot(
-            limit=limit,
-            defaults={
-                "default_model": defaults.get("default_model"),
-                "default_reasoning_effort": defaults.get("default_reasoning_effort"),
-                "codex_exe": exe_path,
-            },
+        snap: dict[str, Any] = dict(
+            self.telemetry.get_snapshot(
+                limit=limit,
+                defaults={
+                    "default_model": defaults["default_model"],
+                    "default_reasoning_effort": defaults["default_reasoning_effort"],
+                    "codex_exe": exe_path,
+                },
+            )
         )
         cached_quota = self.get_cached_rate_limits()
         if cached_quota is not None:
@@ -1284,20 +1454,25 @@ class CodexAppServerClient:
         return snap
 
     def clear_telemetry(self) -> dict[str, Any]:
-        return self.telemetry.clear()
+        """清空本地历史遥测记录文件。"""
+        return dict(self.telemetry.clear())
 
     def _load_quota_disk_cache(self) -> None:
+        """启动时从本地磁盘恢复上次有效的配额缓存，避免 UI 首次加载时长时间空白。"""
         try:
             if not safe_is_file(self._quota_cache_path):
                 return
-            data = json.loads(self._quota_cache_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and data.get("available"):
-                age = max(0.0, time.time() - float(data.get("fetched_at") or 0))
-                self._quota_cache = (time.monotonic() - age, data)
+            decoded: Any = json.loads(self._quota_cache_path.read_text(encoding="utf-8"))
+            if isinstance(decoded, dict):
+                data = cast(dict[str, Any], decoded)
+                if data.get("available"):
+                    age = max(0.0, time.time() - _as_float(data.get("fetched_at")))
+                    self._quota_cache = (time.monotonic() - age, data)
         except (OSError, ValueError):
             pass
 
     def _save_quota_disk_cache(self, payload: dict[str, Any]) -> None:
+        """将有效的官方配额快照原子写入本地磁盘缓存文件。"""
         if not payload.get("available"):
             return
         try:
@@ -1310,6 +1485,7 @@ class CodexAppServerClient:
             pass
 
     def get_cached_rate_limits(self) -> dict[str, Any] | None:
+        """非阻塞返回内存/磁盘缓存中的官方配额信息；API Key 模式下返回说明性占位对象。"""
         if self._allow_api_key():
             return {
                 "available": False,
@@ -1325,23 +1501,26 @@ class CodexAppServerClient:
         return dict(cached[1]) if cached is not None else None
 
     def _fetch_rate_limits_live(self) -> dict[str, Any]:
+        """实时调用 `account/rateLimits/read` 获取官方 5 小时与每周额度窗口并刷新缓存。"""
         now = time.monotonic()
         try:
             self.ensure_started()
             raw = self._request("account/rateLimits/read", {}, timeout_sec=15.0)
-            rl = raw.get("rateLimits") or {}
-            primary = rl.get("primary") or None
-            secondary = rl.get("secondary") or None
-            reset_credits = raw.get("rateLimitResetCredits") or {}
+            rl = _as_dict(raw.get("rateLimits"))
+            primary_raw = rl.get("primary")
+            secondary_raw = rl.get("secondary")
+            primary = cast(dict[str, Any], primary_raw) if isinstance(primary_raw, dict) else None
+            secondary = cast(dict[str, Any], secondary_raw) if isinstance(secondary_raw, dict) else None
+            reset_credits = _as_dict(raw.get("rateLimitResetCredits"))
 
             def _fmt_window(win: dict[str, Any] | None) -> dict[str, Any] | None:
-                if not isinstance(win, dict):
+                if win is None:
                     return None
-                used = int(win.get("usedPercent") or 0)
+                used = _as_int(win.get("usedPercent"))
                 return {
                     "used_percent": max(0, min(100, used)),
                     "remaining_percent": max(0, min(100, 100 - used)),
-                    "window_minutes": int(win.get("windowDurationMins") or 0),
+                    "window_minutes": _as_int(win.get("windowDurationMins")),
                     "resets_at": win.get("resetsAt"),
                 }
 
@@ -1352,7 +1531,7 @@ class CodexAppServerClient:
                 "plan_type": rl.get("planType") or self._account.get("planType"),
                 "primary": _fmt_window(primary),
                 "secondary": _fmt_window(secondary),
-                "reset_credits_available": int(reset_credits.get("availableCount") or 0),
+                "reset_credits_available": _as_int(reset_credits.get("availableCount")),
                 "fetched_at": int(time.time()),
             }
         except (OSError, RuntimeError) as exc:
@@ -1373,7 +1552,7 @@ class CodexAppServerClient:
         return dict(payload)
 
     def get_rate_limits(self, *, force: bool = False) -> dict[str, Any]:
-        """Read official 5h/weekly rate limits with disk-backed SWR cache (60s fresh TTL)."""
+        """读取官方 5 小时/每周配额限制，采用带磁盘持久化的 SWR 缓存策略（60 秒新鲜期）。"""
         now = time.monotonic()
         if self._allow_api_key():
             return self.get_cached_rate_limits() or {}
@@ -1386,6 +1565,7 @@ class CodexAppServerClient:
             age = now - cached[0]
             if age < 60.0:
                 return dict(cached[1])
+            # 缓存已过期但非强制刷新：立即返回旧值并在后台单飞刷新
             if not refreshing:
                 with self._state_lock:
                     self._quota_refreshing = True

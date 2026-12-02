@@ -1,34 +1,60 @@
-"""Cross-platform OpenAI Codex binary discovery and local defaults reader."""
+"""跨平台 OpenAI Codex 可执行文件自动发现与本地默认配置读取模块。"""
 
 from __future__ import annotations
 
 import glob
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
 import tomllib
-from typing import Any
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, TypedDict, cast
 
 from codex_mcp._platform import popen_kwargs, resolve_system_exe, safe_home, safe_is_file
 
-
-_VERSION_RE = re.compile(r"(\d+(?:\.\d+)+)")
-_WINDOWS_VALID_EXTS = frozenset({".exe", ".cmd", ".bat", ".com"})
-_CMD_JS_TARGET_RE = re.compile(
+# 用于从安装路径中提取版本号，按最新版本优先排序
+_VERSION_RE: re.Pattern[str] = re.compile(r"(\d+(?:\.\d+)+)")
+# Windows 下允许直接作为 Codex 入口执行的合法扩展名（刻意排除 .ps1 等脚本）
+_WINDOWS_VALID_EXTS: frozenset[str] = frozenset({".exe", ".cmd", ".bat", ".com"})
+# 从 npm/pnpm 生成的 .cmd 包装脚本中解析目标 JS 入口路径
+_CMD_JS_TARGET_RE: re.Pattern[str] = re.compile(
     r"""(?:%~?dp0%?|%dp0%)[\\/]+([^\r\n"']+\.(?:m?js|cjs))""",
     re.IGNORECASE,
 )
-_CMD_EXE_TARGET_RE = re.compile(
+# 从 .cmd 包装脚本中解析目标原生 .exe 路径
+_CMD_EXE_TARGET_RE: re.Pattern[str] = re.compile(
     r"""(?:%~?dp0%?|%dp0%)[\\/]+([^\r\n"']+\.exe)""",
     re.IGNORECASE,
 )
 
 
+class CachedModelMetadata(TypedDict):
+    """本地 `~/.codex/models_cache.json` 中缓存的模型元数据。"""
+
+    slug: str
+    display_name: str
+    description: str
+    default_reasoning_level: str | None
+    supported_reasoning_levels: list[str]
+    visibility: str
+    priority: int
+
+
+class CodexDefaults(TypedDict):
+    """从 `~/.codex` 读取的默认模型、推理强度与缓存模型字典。"""
+
+    default_model: str | None
+    default_reasoning_effort: str | None
+    service_tier: str | None
+    cached_models: dict[str, CachedModelMetadata]
+
+
 def _build_windows_appx_re() -> re.Pattern[str]:
+    """构造用于匹配 WindowsApps 中 OpenAI.Codex 安装目录的正则表达式。"""
     drive = os.environ.get("SystemDrive", "C:").strip().rstrip("\\/")
     if len(drive) == 1 and drive.isalpha():
         drive = f"{drive}:"
@@ -41,6 +67,7 @@ def _build_windows_appx_re() -> re.Pattern[str]:
 
 
 def _parse_version_tuple(text: str) -> tuple[int, ...]:
+    """从路径字符串中提取语义化版本元组，用于降序挑选最新版本。"""
     match = _VERSION_RE.search(text)
     if not match:
         return (0,)
@@ -48,6 +75,7 @@ def _parse_version_tuple(text: str) -> tuple[int, ...]:
 
 
 def _safe_glob(pattern: str) -> list[str]:
+    """安全执行路径通配匹配并按版本号降序排列，屏蔽底层 `OSError`。"""
     try:
         return sorted(glob.glob(pattern), key=_parse_version_tuple, reverse=True)
     except OSError:
@@ -55,6 +83,7 @@ def _safe_glob(pattern: str) -> list[str]:
 
 
 def _is_usable_executable(path_str: str) -> bool:
+    """检查候选路径是否为当前平台可直接运行的可执行文件。"""
     if not path_str:
         return False
     try:
@@ -68,6 +97,7 @@ def _is_usable_executable(path_str: str) -> bool:
 
 
 def _query_appx_install_location() -> str | None:
+    """在 Windows 下通过 PowerShell 查询 Microsoft Store 版 OpenAI.Codex 的安装根目录。"""
     ps_exe = resolve_system_exe("powershell")
     if not ps_exe:
         return None
@@ -97,6 +127,7 @@ def _query_appx_install_location() -> str | None:
 
 
 def _extract_windowsapps_root_from_config(config_path: Path) -> str | None:
+    """从 `~/.codex/config.toml` 文本中尝试提取 WindowsApps 安装路径，避免启动 PowerShell 查询。"""
     try:
         raw = config_path.read_text(encoding="utf-8", errors="ignore")
     except OSError:
@@ -108,7 +139,7 @@ def _extract_windowsapps_root_from_config(config_path: Path) -> str | None:
 
 
 def _find_npm_vendor_codex_exe(npm_root_or_bin: Path) -> str | None:
-    """Locate a native @openai/codex vendor codex.exe inside an npm/pnpm prefix."""
+    """在 npm/pnpm 全局目录中定位 `@openai/codex` 内置的原生 `codex.exe` 二进制文件。"""
     pkg_dir = (
         npm_root_or_bin / "node_modules" / "@openai" / "codex"
         if npm_root_or_bin.name != "codex"
@@ -128,6 +159,7 @@ def _find_npm_vendor_codex_exe(npm_root_or_bin: Path) -> str | None:
 
 
 def _ide_extension_candidates(home: Path, *, windows: bool) -> list[str]:
+    """收集 VS Code / Cursor / Antigravity 扩展目录中附带的 Codex 二进制候选路径。"""
     candidates: list[str] = []
     binary = "codex.exe" if windows else "codex"
     for dotdir in (".vscode", ".cursor", ".antigravity"):
@@ -137,6 +169,7 @@ def _ide_extension_candidates(home: Path, *, windows: bool) -> list[str]:
 
 
 def _resolve_which_windows() -> str | None:
+    """通过 Windows PATH 解析 Codex，优先原生 `.exe` 并自动穿透 npm `.cmd` 包装层。"""
     exe_hit = shutil.which("codex.exe")
     if exe_hit and _is_usable_executable(exe_hit):
         return os.path.normpath(exe_hit)
@@ -148,7 +181,7 @@ def _resolve_which_windows() -> str | None:
     hit_path = Path(hit)
     ext = hit_path.suffix.lower()
     if ext not in _WINDOWS_VALID_EXTS:
-        # Reject .ps1 or extensionless shell shims; check sibling .exe/.cmd/.bat in same dir
+        # 拒绝 .ps1 或无扩展名的 shell shim，尝试查找同目录下的 .exe/.cmd/.bat 兄弟文件
         for alt_ext in (".exe", ".cmd", ".bat"):
             alt = hit_path.with_suffix(alt_ext)
             if _is_usable_executable(str(alt)):
@@ -172,11 +205,13 @@ def _resolve_which_windows() -> str | None:
 def _windows_probe_candidates(
     *,
     config_path: Path | None,
-    appx_location_fn: Any,
+    appx_location_fn: Callable[[], str | None],
 ) -> list[str]:
+    """按优先级生成 Windows 平台的 Codex 候选安装路径列表。"""
     home = safe_home()
     candidates: list[str] = []
 
+    # 1. 优先从 config.toml 缓存的 WindowsApps 路径直接命中
     cfg_file = config_path or (home / ".codex" / "config.toml")
     cfg_root = _extract_windowsapps_root_from_config(cfg_file)
     if cfg_root:
@@ -184,15 +219,17 @@ def _windows_probe_candidates(
         if _is_usable_executable(cand):
             return [cand]
 
+    # 2. 通过 Appx 查询桌面版安装路径
     appx_root = appx_location_fn()
     if appx_root:
         cand = str(Path(appx_root) / "app" / "resources" / "codex.exe")
         if _is_usable_executable(cand):
             return [cand]
 
+    # 3. 扫描 WindowsApps、sandbox-bin 与常见包管理器（npm/pnpm/bun/scoop/winget）
     program_files = os.environ.get("ProgramFiles") or r"C:\Program Files"
-    glob_hits = _safe_glob(str(Path(program_files) / "WindowsApps" / "OpenAI.Codex_*" / "app" / "resources" / "codex.exe"))
-    candidates.extend(glob_hits)
+    appx_glob = str(Path(program_files) / "WindowsApps" / "OpenAI.Codex_*" / "app" / "resources" / "codex.exe")
+    candidates.extend(_safe_glob(appx_glob))
     candidates.append(str(home / ".codex" / ".sandbox-bin" / "codex.exe"))
 
     appdata = Path(os.environ.get("APPDATA") or (home / "AppData" / "Roaming"))
@@ -219,7 +256,7 @@ def _windows_probe_candidates(
     )
     candidates.extend(_ide_extension_candidates(home, windows=True))
 
-    # .cmd/.bat shims only after all native .exe candidates
+    # 4. 仅在所有原生 .exe 候选均未命中时，回退到 .cmd 批处理包装脚本
     candidates.extend(
         [
             str(npm_dir / "codex.cmd"),
@@ -231,8 +268,9 @@ def _windows_probe_candidates(
 
 
 def _macos_probe_candidates() -> list[str]:
+    """按优先级生成 macOS 平台的 Codex 候选安装路径列表。"""
     home = safe_home()
-    candidates = [
+    candidates: list[str] = [
         "/Applications/Codex.app/Contents/Resources/codex",
         str(home / "Applications" / "Codex.app" / "Contents" / "Resources" / "codex"),
         "/opt/homebrew/bin/codex",
@@ -248,18 +286,18 @@ def _macos_probe_candidates() -> list[str]:
     ]
     candidates.extend(_safe_glob(str(home / ".nvm" / "versions" / "node" / "*" / "bin" / "codex")))
     candidates.extend(_safe_glob(str(home / ".fnm" / "node-versions" / "*" / "installation" / "bin" / "codex")))
-    candidates.extend(
-        _safe_glob(
-            str(home / "Library" / "Application Support" / "fnm" / "node-versions" / "*" / "installation" / "bin" / "codex")
-        )
+    fnm_app_support = str(
+        home / "Library" / "Application Support" / "fnm" / "node-versions" / "*" / "installation" / "bin" / "codex"
     )
+    candidates.extend(_safe_glob(fnm_app_support))
     candidates.extend(_ide_extension_candidates(home, windows=False))
     return candidates
 
 
 def _linux_probe_candidates() -> list[str]:
+    """按优先级生成 Linux 平台的 Codex 候选安装路径列表。"""
     home = safe_home()
-    candidates = [
+    candidates: list[str] = [
         str(home / ".local" / "bin" / "codex"),
         "/usr/local/bin/codex",
         "/home/linuxbrew/.linuxbrew/bin/codex",
@@ -274,9 +312,10 @@ def _linux_probe_candidates() -> list[str]:
     ]
     candidates.extend(_safe_glob(str(home / ".nvm" / "versions" / "node" / "*" / "bin" / "codex")))
     candidates.extend(_safe_glob(str(home / ".fnm" / "node-versions" / "*" / "installation" / "bin" / "codex")))
-    candidates.extend(
-        _safe_glob(str(home / ".local" / "share" / "fnm" / "node-versions" / "*" / "installation" / "bin" / "codex"))
+    fnm_local_share = str(
+        home / ".local" / "share" / "fnm" / "node-versions" / "*" / "installation" / "bin" / "codex"
     )
+    candidates.extend(_safe_glob(fnm_local_share))
     candidates.extend(_ide_extension_candidates(home, windows=False))
     return candidates
 
@@ -285,9 +324,12 @@ def find_codex_exe(
     explicit_path: str | None = None,
     *,
     config_path: Path | None = None,
-    appx_location_fn: Any = _query_appx_install_location,
+    appx_location_fn: Callable[[], str | None] = _query_appx_install_location,
 ) -> str:
-    """Resolve the best available local official OpenAI Codex binary lazily."""
+    """按优先级惰性解析本机可用的官方 OpenAI Codex 可执行文件路径。
+
+    解析顺序：显式参数 `explicit_path` > 环境变量 `CODEX_BIN` > PATH 查找 > 平台常见安装目录探测。
+    """
     if explicit_path and _is_usable_executable(explicit_path):
         return os.path.normpath(explicit_path)
 
@@ -318,13 +360,14 @@ def find_codex_exe(
         if _is_usable_executable(candidate):
             return os.path.normpath(candidate)
 
-    raise FileNotFoundError(
-        "Unable to locate Codex. Set CODEX_BIN or install OpenAI Codex."
-    )
+    raise FileNotFoundError("Unable to locate Codex. Set CODEX_BIN or install OpenAI Codex.")
 
 
 def resolve_launch_command(exe: str) -> list[str]:
-    """Resolve Windows .cmd/.bat shims to native codex.exe or [node.exe, entry.js] when possible."""
+    """将 Windows `.cmd`/`.bat` 包装脚本尽可能解包为原生 `codex.exe` 或 `[node.exe, entry.js]`。
+
+    这样可以避免经由 `cmd.exe` 中转带来的信号传递异常、参数转义风险与残留子进程问题。
+    """
     if sys.platform != "win32":
         return [exe]
 
@@ -371,46 +414,73 @@ def resolve_launch_command(exe: str) -> list[str]:
     return [exe]
 
 
-def read_codex_defaults(codex_home: Path | None = None) -> dict[str, Any]:
-    """Read default model, reasoning effort, and cached model metadata from ~/.codex."""
+def read_codex_defaults(codex_home: Path | None = None) -> CodexDefaults:
+    """从 `~/.codex/config.toml` 与 `models_cache.json` 读取默认模型、推理强度和模型缓存元数据。"""
     base = codex_home or (safe_home() / ".codex")
     config_path = base / "config.toml"
     cache_path = base / "models_cache.json"
 
-    defaults: dict[str, Any] = {
+    cached_models: dict[str, CachedModelMetadata] = {}
+    defaults: CodexDefaults = {
         "default_model": None,
         "default_reasoning_effort": None,
         "service_tier": None,
-        "cached_models": {},
+        "cached_models": cached_models,
     }
 
+    # 读取用户默认配置（模型、推理强度、服务档位）
     try:
-        parsed = tomllib.loads(config_path.read_text(encoding="utf-8"))
-        defaults["default_model"] = parsed.get("model")
-        defaults["default_reasoning_effort"] = parsed.get("model_reasoning_effort")
-        defaults["service_tier"] = parsed.get("service_tier")
+        parsed: dict[str, Any] = tomllib.loads(config_path.read_text(encoding="utf-8"))
+        raw_model = parsed.get("model")
+        raw_effort = parsed.get("model_reasoning_effort")
+        raw_tier = parsed.get("service_tier")
+        defaults["default_model"] = raw_model if isinstance(raw_model, str) else None
+        defaults["default_reasoning_effort"] = raw_effort if isinstance(raw_effort, str) else None
+        defaults["service_tier"] = raw_tier if isinstance(raw_tier, str) else None
     except (OSError, tomllib.TOMLDecodeError):
         pass
 
+    # 读取 Codex CLI 缓存的模型列表与各自支持的推理强度等级
     try:
-        cache_data = json.loads(cache_path.read_text(encoding="utf-8"))
-        for item in cache_data.get("models", []):
-            slug = item.get("slug")
-            if not slug:
-                continue
-            defaults["cached_models"][slug] = {
-                "slug": slug,
-                "display_name": item.get("display_name") or slug,
-                "description": item.get("description") or "",
-                "default_reasoning_level": item.get("default_reasoning_level"),
-                "supported_reasoning_levels": [
-                    lvl.get("effort")
-                    for lvl in (item.get("supported_reasoning_levels") or [])
-                    if lvl.get("effort")
-                ],
-                "visibility": item.get("visibility", "list"),
-                "priority": item.get("priority", 999),
-            }
+        raw_cache: Any = json.loads(cache_path.read_text(encoding="utf-8"))
+        if isinstance(raw_cache, dict):
+            cache_dict = cast(dict[str, Any], raw_cache)
+            raw_models = cache_dict.get("models")
+            if isinstance(raw_models, list):
+                for raw_item in cast(list[Any], raw_models):
+                    if not isinstance(raw_item, dict):
+                        continue
+                    item = cast(dict[str, Any], raw_item)
+                    slug = item.get("slug")
+                    if not isinstance(slug, str) or not slug:
+                        continue
+                    display_name_raw = item.get("display_name")
+                    description_raw = item.get("description")
+                    default_level_raw = item.get("default_reasoning_level")
+                    visibility_raw = item.get("visibility")
+                    priority_raw = item.get("priority")
+
+                    supported_levels: list[str] = []
+                    raw_levels = item.get("supported_reasoning_levels")
+                    if isinstance(raw_levels, list):
+                        for raw_lvl in cast(list[Any], raw_levels):
+                            if isinstance(raw_lvl, dict):
+                                effort_val = cast(dict[str, Any], raw_lvl).get("effort")
+                                if isinstance(effort_val, str) and effort_val:
+                                    supported_levels.append(effort_val)
+
+                    display_name = (
+                        display_name_raw if isinstance(display_name_raw, str) and display_name_raw else slug
+                    )
+                    cached_models[slug] = {
+                        "slug": slug,
+                        "display_name": display_name,
+                        "description": description_raw if isinstance(description_raw, str) else "",
+                        "default_reasoning_level": default_level_raw if isinstance(default_level_raw, str) else None,
+                        "supported_reasoning_levels": supported_levels,
+                        "visibility": visibility_raw if isinstance(visibility_raw, str) else "list",
+                        "priority": priority_raw if isinstance(priority_raw, int) else 999,
+                    }
     except (OSError, ValueError):
         pass
 

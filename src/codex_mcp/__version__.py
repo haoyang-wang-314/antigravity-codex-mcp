@@ -1,3 +1,7 @@
-"""Single source of truth for antigravity-codex-mcp version."""
+"""antigravity-codex-mcp 包版本号的唯一数据源。"""
 
-__version__ = "3.0.0"
+from __future__ import annotations
+
+from typing import Final
+
+__version__: Final[str] = "3.0.0"

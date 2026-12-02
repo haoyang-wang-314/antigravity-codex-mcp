@@ -1,30 +1,43 @@
-"""Cross-platform process, filesystem, locking, and resource helpers."""
+"""跨平台进程管理、文件系统操作、文件锁与打包资源读取辅助模块。"""
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import contextmanager
-from importlib import resources
 import os
-from pathlib import Path
 import signal
 import stat
 import subprocess
 import sys
 import tempfile
 import time
-from typing import Any
+from collections.abc import Generator
+from contextlib import contextmanager
+from importlib import resources
+from importlib.resources.abc import Traversable
+from pathlib import Path
+from typing import Any, TypedDict
+
+
+class UIBundleInfo(TypedDict):
+    """单个打包 UI 资源文件的检查结果。"""
+
+    path: str
+    exists: bool
+    size_bytes: int
 
 
 def popen_kwargs() -> dict[str, Any]:
-    """Return platform-specific subprocess.Popen keyword arguments."""
+    """返回适配当前操作系统的 `subprocess.Popen` 附加参数。
+
+    - Windows 下使用 `CREATE_NO_WINDOW`，避免弹出多余的控制台窗口；
+    - POSIX 平台下使用 `start_new_session=True`，让子进程独立成进程组，便于后续整组终止。
+    """
     if sys.platform == "win32":
         return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
     return {"start_new_session": True}
 
 
 def safe_home() -> Path:
-    """Return the user's home directory, falling back to temp if unavailable."""
+    """安全获取当前用户主目录；若环境异常无法解析，则回退到系统临时目录。"""
     try:
         return Path.home()
     except (RuntimeError, OSError):
@@ -32,7 +45,7 @@ def safe_home() -> Path:
 
 
 def safe_is_file(path: Path | str) -> bool:
-    """Check whether *path* is a regular file without raising OSError."""
+    """判断路径是否为常规文件，屏蔽权限或坏路径导致的 `OSError`。"""
     try:
         return Path(path).is_file()
     except OSError:
@@ -40,7 +53,7 @@ def safe_is_file(path: Path | str) -> bool:
 
 
 def safe_is_dir(path: Path | str) -> bool:
-    """Check whether *path* is a directory without raising OSError."""
+    """判断路径是否为目录，屏蔽权限或坏路径导致的 `OSError`。"""
     try:
         return Path(path).is_dir()
     except OSError:
@@ -48,7 +61,7 @@ def safe_is_dir(path: Path | str) -> bool:
 
 
 def resolve_default_data_dir(data_dir: str | Path | None = None) -> Path:
-    """Resolve persistent local storage directory (--data-dir > CODEX_MCP_DATA_DIR > ~/.gemini/config)."""
+    """解析本地持久化数据目录，优先级：`--data-dir` > `CODEX_MCP_DATA_DIR` > `~/.gemini/config`。"""
     if data_dir is not None and str(data_dir).strip():
         return Path(data_dir).expanduser()
     env_dir = os.environ.get("CODEX_MCP_DATA_DIR", "").strip()
@@ -58,7 +71,7 @@ def resolve_default_data_dir(data_dir: str | Path | None = None) -> Path:
 
 
 def resolve_system_exe(name: str) -> str | None:
-    """Resolve a system executable (e.g. git, powershell) without Windows CWD hijacking."""
+    """安全解析系统可执行文件（如 `git`、`powershell`），防止 Windows 下当前工作目录（CWD）劫持。"""
     cleaned = name.strip()
     if not cleaned:
         return None
@@ -66,6 +79,7 @@ def resolve_system_exe(name: str) -> str | None:
     if sys.platform == "win32":
         lowered = cleaned.lower()
         system_root = Path(os.environ.get("SystemRoot") or r"C:\Windows")
+        # 对系统核心工具优先直接定位到 System32 固定路径
         if lowered in {"powershell", "powershell.exe"}:
             ps_exe = system_root / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
             if safe_is_file(ps_exe):
@@ -78,7 +92,7 @@ def resolve_system_exe(name: str) -> str | None:
         path_env = os.environ.get("PATH", "")
         pathext_raw = os.environ.get("PATHEXT", ".EXE;.CMD;.BAT;.COM")
         pathext = [ext.lower() for ext in pathext_raw.split(";") if ext.strip()]
-        # Prefer native executables over batch shims when searching PATH
+        # 检索 PATH 时优先选择原生可执行文件（.exe/.com），其次才是批处理包装脚本（.cmd/.bat）
         ordered_exts = sorted(
             pathext,
             key=lambda e: 0 if e in {".exe", ".com"} else (1 if e in {".cmd", ".bat"} else 2),
@@ -94,6 +108,7 @@ def resolve_system_exe(name: str) -> str | None:
             if not entry or entry == ".":
                 continue
             try:
+                # 跳过与当前工作目录相同的 PATH 条目，防止恶意工作区植入同名可执行文件
                 if cwd_norm and os.path.normcase(os.path.abspath(entry)) == cwd_norm:
                     continue
             except OSError:
@@ -107,10 +122,8 @@ def resolve_system_exe(name: str) -> str | None:
                     return os.path.normpath(str(cand))
         return None
 
-    # POSIX: search PATH entries only, skipping empty / "." entries
-    path_entries = [
-        p for p in os.environ.get("PATH", "").split(os.pathsep) if p.strip() and p.strip() != "."
-    ]
+    # POSIX 平台：仅检索非空且非 "." 的 PATH 目录，并检查可执行权限
+    path_entries = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p.strip() and p.strip() != "."]
     for entry in path_entries:
         cand = Path(entry) / cleaned
         try:
@@ -122,13 +135,14 @@ def resolve_system_exe(name: str) -> str | None:
 
 
 def terminate_process_tree(proc: subprocess.Popen[Any], timeout: float = 5.0) -> None:
-    """Gracefully close stdin, terminate a subprocess, and escalate to process-tree kill if needed."""
+    """优雅关闭子进程标准输入并终止进程；若超时未退出，则升级为强制清理整个进程树。"""
     if proc.stdin is not None:
         try:
             proc.stdin.close()
         except OSError:
             pass
 
+    # 若进程已经结束，无需继续清理
     if proc.poll() is not None:
         return
 
@@ -139,6 +153,7 @@ def terminate_process_tree(proc: subprocess.Popen[Any], timeout: float = 5.0) ->
     except (OSError, subprocess.SubprocessError):
         pass
 
+    # 温和终止失败后，按平台执行进程树级强杀
     if sys.platform == "win32":
         taskkill = resolve_system_exe("taskkill")
         if taskkill and proc.pid:
@@ -161,6 +176,7 @@ def terminate_process_tree(proc: subprocess.Popen[Any], timeout: float = 5.0) ->
             except OSError:
                 pass
 
+    # 最终兜底：再次尝试 kill 并回收进程句柄
     try:
         if proc.poll() is None:
             proc.kill()
@@ -176,7 +192,7 @@ def atomic_write_text(
     private: bool = True,
     encoding: str = "utf-8",
 ) -> None:
-    """Atomically write *text* to *path* using a same-directory temp file and os.replace."""
+    """以原子方式将文本写入目标路径：先写入同目录临时文件并刷盘，再通过 `os.replace` 替换。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(
         dir=str(path.parent),
@@ -193,12 +209,14 @@ def atomic_write_text(
             except OSError:
                 pass
 
+        # POSIX 平台下将敏感本地状态文件权限收敛为 0o600（仅属主可读写）
         if private and os.name == "posix":
             try:
                 os.chmod(tmp_path, 0o600)
             except OSError:
                 pass
 
+        # Windows 上杀毒软件或并发读取可能短暂占用目标文件，这里做有限次指数退避重试
         attempts = 6 if sys.platform == "win32" else 2
         for attempt in range(attempts):
             try:
@@ -209,6 +227,7 @@ def atomic_write_text(
                     raise
                 time.sleep(0.02 * (attempt + 1))
     except Exception:
+        # 写入或替换失败时清理残留临时文件
         try:
             tmp_path.unlink(missing_ok=True)
         except OSError:
@@ -217,8 +236,8 @@ def atomic_write_text(
 
 
 @contextmanager
-def file_lock(lock_path: Path, timeout: float = 5.0) -> Iterator[None]:
-    """Cross-platform advisory file lock context manager."""
+def file_lock(lock_path: Path, timeout: float = 5.0) -> Generator[None, None, None]:
+    """跨平台建议性文件锁上下文管理器（Windows 使用 `msvcrt`，POSIX 使用 `fcntl`）。"""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+b") as handle:
         if os.name == "posix":
@@ -236,6 +255,7 @@ def file_lock(lock_path: Path, timeout: float = 5.0) -> Iterator[None]:
                 while True:
                     handle.seek(0)
                     try:
+                        # 仅锁定第 1 字节作为互斥标记
                         msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
                         locked = True
                         break
@@ -264,7 +284,8 @@ def file_lock(lock_path: Path, timeout: float = 5.0) -> Iterator[None]:
                     pass
 
 
-def _ui_bundle_location(name: str) -> tuple[str, Any]:
+def _ui_bundle_location(name: str) -> tuple[str, Path | Traversable]:
+    """定位打包的 MCP App HTML 资源，优先采用 `CODEX_MCP_UI_DIR` 覆盖目录。"""
     filename = f"{name}.html"
     override = os.environ.get("CODEX_MCP_UI_DIR", "").strip()
     if override:
@@ -276,7 +297,7 @@ def _ui_bundle_location(name: str) -> tuple[str, Any]:
 
 
 def read_ui_bundle(name: str) -> str:
-    """Read a packaged MCP App HTML bundle (honoring CODEX_MCP_UI_DIR override)."""
+    """读取打包的 MCP App HTML 资源内容（支持通过 `CODEX_MCP_UI_DIR` 覆盖）。"""
     display_path, target = _ui_bundle_location(name)
     try:
         if not target.is_file():
@@ -285,14 +306,12 @@ def read_ui_bundle(name: str) -> str:
             )
         return target.read_text(encoding="utf-8")
     except OSError as exc:
-        raise FileNotFoundError(
-            f"UI bundle could not be read at {display_path}: {exc}"
-        ) from exc
+        raise FileNotFoundError(f"UI bundle could not be read at {display_path}: {exc}") from exc
 
 
-def inspect_ui_bundles() -> dict[str, dict[str, Any]]:
-    """Inspect bundled sidebar/dashboard UI HTML assets for --doctor."""
-    report: dict[str, dict[str, Any]] = {}
+def inspect_ui_bundles() -> dict[str, UIBundleInfo]:
+    """检查内置的 sidebar 与 dashboard UI 静态资源状态，供 `--doctor` 诊断使用。"""
+    report: dict[str, UIBundleInfo] = {}
     for name in ("sidebar", "dashboard"):
         display_path, target = _ui_bundle_location(name)
         exists = False
@@ -303,11 +322,10 @@ def inspect_ui_bundles() -> dict[str, dict[str, Any]]:
                 exists = stat.S_ISREG(info.st_mode)
                 if exists:
                     size = info.st_size
-            else:
-                if target.is_file():
-                    data = target.read_bytes()
-                    exists = True
-                    size = len(data)
+            elif target.is_file():
+                data = target.read_bytes()
+                exists = True
+                size = len(data)
         except OSError:
             pass
         report[name] = {"path": display_path, "exists": exists, "size_bytes": size}

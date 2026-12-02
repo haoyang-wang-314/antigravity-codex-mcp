@@ -1,22 +1,29 @@
-"""Thread-safe and process-safe local JSONL telemetry store with secret redaction."""
+"""线程安全且进程安全的本地 JSONL 遥测存储模块（内置敏感凭据脱敏）。"""
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
 import json
 import math
 import os
-from pathlib import Path
 import re
 import threading
 import time
-from typing import Any
 import uuid
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Final, TypedDict, cast
 
 from codex_mcp._platform import atomic_write_text, file_lock, resolve_default_data_dir, safe_is_file
 
+# 常见密钥、令牌、私钥与 URL 凭据的正则脱敏规则集合
+_SECRET_ASSIGNMENT_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?i)\b([A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_KEY|AUTH_TOKEN|ACCESS_TOKEN|"
+    r"REFRESH_TOKEN|PRIVATE_KEY|PASSWORD|PASSWD|SECRET|TOKEN))\s*([=:])\s*"
+    r"""(['"]?)([^\s'"`]{6,})\3"""
+)
 
-_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+_SECRET_PATTERNS: Final[tuple[tuple[re.Pattern[str], str], ...]] = (
     (
         re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
         "[REDACTED PRIVATE KEY]",
@@ -27,17 +34,101 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16,}\b"), "[REDACTED]"),
     (re.compile(r"(?i)(\bBearer\s+)[A-Za-z0-9._\-+/=]{12,}"), r"\1[REDACTED]"),
     (re.compile(r"(https?://[^:\s/@]+:)([^@\s/]+)(@)"), r"\1[REDACTED]\3"),
-    (
-        re.compile(
-            r"""(?i)\b([A-Z0-9_]*(?:API_KEY|SECRET_KEY|ACCESS_KEY|AUTH_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|PRIVATE_KEY|PASSWORD|PASSWD|SECRET|TOKEN))\s*([=:])\s*(['"]?)([^\s'"`]{6,})\3"""
-        ),
-        r"\1\2\3[REDACTED]\3",
-    ),
+    (_SECRET_ASSIGNMENT_RE, r"\1\2\3[REDACTED]\3"),
 )
 
 
+class TokenUsage(TypedDict):
+    """标准化后的 Token 消耗统计结构。"""
+
+    input_tokens: int
+    cached_input_tokens: int
+    output_tokens: int
+    reasoning_output_tokens: int
+    total_tokens: int
+
+
+class StepEntry(TypedDict):
+    """单条任务执行步骤的时间线记录。"""
+
+    ts: str
+    kind: str
+    label: str
+
+
+class DailyBucket(TypedDict):
+    """按自然日聚合的调用量、Token 消耗与失败次数统计桶。"""
+
+    date: str
+    label: str
+    calls: int
+    tokens: int
+    failed: int
+
+
+class ModelStatsBucket(TypedDict):
+    """按模型维度聚合的调用统计、耗时与推理强度分布。"""
+
+    model: str
+    calls: int
+    completed: int
+    failed: int
+    total_tokens: int
+    total_duration_ms: int
+    efforts: dict[str, int]
+    avg_duration_ms: int
+
+
+class TelemetryStats(TypedDict):
+    """遥测快照中的全局聚合统计指标。"""
+
+    today_calls: int
+    total_calls: int
+    success_count: int
+    failed_count: int
+    avg_duration_ms: int
+    p95_duration_ms: int
+    daily_7d: list[DailyBucket]
+    total_tokens: int
+    input_tokens: int
+    cached_input_tokens: int
+    output_tokens: int
+    reasoning_output_tokens: int
+    cache_hit_rate: float
+    by_model: list[ModelStatsBucket]
+
+
+class TelemetrySnapshot(TypedDict):
+    """供 UI 仪表盘与状态工具使用的完整遥测快照。"""
+
+    active_calls: list[dict[str, Any]]
+    stats: TelemetryStats
+    history: list[dict[str, Any]]
+    defaults: Mapping[str, Any]
+
+
+class TelemetryClearResult(TypedDict):
+    """清空遥测历史记录的结果。"""
+
+    cleared: bool
+
+
+def _coerce_int(value: Any, default: int = 0) -> int:
+    """安全将任意 JSON 值转换为整数，异常时返回默认值。"""
+    if value is None or isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, (float, str)):
+        try:
+            return int(value)
+        except ValueError:
+            return default
+    return default
+
+
 def redact_secrets(text: str | None) -> str:
-    """Redact common API keys, tokens, credentials, and secret assignments from text."""
+    """对文本中的常见 API Key、令牌、私钥、Basic 认证 URL 及密钥赋值进行脱敏替换。"""
     if not text:
         return ""
     result = text
@@ -46,14 +137,15 @@ def redact_secrets(text: str | None) -> str:
     return result
 
 
-def _normalize_token_usage(raw: dict[str, Any] | None) -> dict[str, int] | None:
-    if not isinstance(raw, dict):
+def normalize_token_usage(raw: Mapping[str, Any] | None) -> TokenUsage | None:
+    """将 Codex 上报的驼峰或蛇形 Token 统计字段统一规范化为 `TokenUsage` 结构。"""
+    if not isinstance(raw, Mapping):
         return None
-    input_tokens = int(raw.get("inputTokens") or raw.get("input_tokens") or 0)
-    cached_tokens = int(raw.get("cachedInputTokens") or raw.get("cached_input_tokens") or 0)
-    output_tokens = int(raw.get("outputTokens") or raw.get("output_tokens") or 0)
-    reasoning_tokens = int(raw.get("reasoningOutputTokens") or raw.get("reasoning_output_tokens") or 0)
-    total_tokens = int(raw.get("totalTokens") or raw.get("total_tokens") or (input_tokens + output_tokens))
+    input_tokens = _coerce_int(raw.get("inputTokens") or raw.get("input_tokens"))
+    cached_tokens = _coerce_int(raw.get("cachedInputTokens") or raw.get("cached_input_tokens"))
+    output_tokens = _coerce_int(raw.get("outputTokens") or raw.get("output_tokens"))
+    reasoning_tokens = _coerce_int(raw.get("reasoningOutputTokens") or raw.get("reasoning_output_tokens"))
+    total_tokens = _coerce_int(raw.get("totalTokens") or raw.get("total_tokens")) or (input_tokens + output_tokens)
     return {
         "input_tokens": input_tokens,
         "cached_input_tokens": cached_tokens,
@@ -63,13 +155,20 @@ def _normalize_token_usage(raw: dict[str, Any] | None) -> dict[str, int] | None:
     }
 
 
-class TelemetryStore:
-    """Thread-safe and process-safe active call tracker and persistent local JSONL call history store."""
+# 保留下划线别名以兼容历史调用方与单元测试
+_normalize_token_usage = normalize_token_usage
 
-    MAX_RECORDS = 2000
-    TRIM_THRESHOLD = 2200
+
+class TelemetryStore:
+    """线程安全且多进程安全的实时调用跟踪器与本地 JSONL 历史遥测存储。"""
+
+    # 历史记录裁剪后保留的最大条目数
+    MAX_RECORDS: Final[int] = 2000
+    # 当文件行数超过此阈值时触发原子裁剪，避免频繁重写磁盘
+    TRIM_THRESHOLD: Final[int] = 2200
 
     def __init__(self, path: Path | None = None, *, data_dir: Path | str | None = None) -> None:
+        """初始化遥测存储路径、跨进程文件锁路径及内存读写缓存。"""
         env_path = os.environ.get("CODEX_TELEMETRY_FILE", "").strip()
         if path is not None:
             resolved_path = Path(path)
@@ -78,11 +177,12 @@ class TelemetryStore:
         else:
             resolved_path = resolve_default_data_dir(data_dir) / "codex-mcp-telemetry.jsonl"
 
-        self.path = resolved_path
-        self.data_dir = self.path.parent
-        self._lock_path = self.path.with_name(f"{self.path.name}.lock")
-        self._lock = threading.Lock()
+        self.path: Path = resolved_path
+        self.data_dir: Path = self.path.parent
+        self._lock_path: Path = self.path.with_name(f"{self.path.name}.lock")
+        self._lock: threading.Lock = threading.Lock()
         self._active: dict[str, dict[str, Any]] = {}
+        # 基于 (mtime_ns, size) 缓存已解析的 JSONL 记录，减少重复读取开销
         self._cached_sig: tuple[int, int] | None = None
         self._cached_records: list[dict[str, Any]] = []
 
@@ -98,8 +198,10 @@ class TelemetryStore:
         thread_id: str | None = None,
         job_id: str | None = None,
     ) -> str:
+        """登记一条新的运行中调用记录，并返回生成的短 `call_id`。"""
         call_id = uuid.uuid4().hex[:12]
         now_dt = datetime.now().astimezone()
+        steps: list[StepEntry] = []
         entry: dict[str, Any] = {
             "call_id": call_id,
             "job_id": job_id,
@@ -114,28 +216,30 @@ class TelemetryStore:
             "thread_id": thread_id,
             "prompt_preview": redact_secrets(prompt or "")[:240],
             "progress_note": "initializing",
-            "steps": [],
+            "steps": steps,
         }
         with self._lock:
             self._active[call_id] = entry
         return call_id
 
     def update_call(self, call_id: str, **fields: Any) -> None:
+        """增量更新运行中调用的元数据字段（对 `progress_note` 自动执行脱敏）。"""
         with self._lock:
             entry = self._active.get(call_id)
             if not entry:
                 return
-            for k, v in fields.items():
-                if v is not None:
-                    entry[k] = redact_secrets(v) if k == "progress_note" and isinstance(v, str) else v
+            for key, value in fields.items():
+                if value is not None:
+                    entry[key] = redact_secrets(value) if key == "progress_note" and isinstance(value, str) else value
 
     def record_step(self, call_id: str, kind: str, label: str) -> None:
+        """为指定运行中调用追加一条执行步骤，并仅保留最近 12 条。"""
         safe_label = redact_secrets(label)
         with self._lock:
             entry = self._active.get(call_id)
             if entry is None:
                 return
-            steps: list[dict[str, str]] = entry["steps"]
+            steps = cast(list[StepEntry], entry["steps"])
             steps.append(
                 {
                     "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -157,15 +261,24 @@ class TelemetryStore:
         cwd: str | None = None,
         thread_id: str | None = None,
         duration_ms: int = 0,
-        token_usage: dict[str, int] | None = None,
+        token_usage: TokenUsage | Mapping[str, int] | None = None,
         summary_preview: str = "",
-        changed_files: list[dict[str, str]] | None = None,
+        changed_files: Sequence[Mapping[str, Any]] | None = None,
         diff_stat: str = "",
         error: str | None = None,
     ) -> dict[str, Any]:
+        """结束指定调用，将其从活跃表移出并脱敏持久化到 JSONL 历史文件。"""
         now_dt = datetime.now().astimezone()
         with self._lock:
-            active = self._active.pop(call_id, None) or {}
+            active: dict[str, Any] = self._active.pop(call_id, None) or {}
+            raw_steps = active.get("steps")
+            copied_steps: list[dict[str, Any]] = []
+            if isinstance(raw_steps, list):
+                for step in cast(list[Any], raw_steps)[-8:]:
+                    if isinstance(step, Mapping):
+                        copied_steps.append(dict(cast(Mapping[str, Any], step)))
+
+            normalized_files: list[dict[str, Any]] = [dict(item) for item in (changed_files or [])]
             record: dict[str, Any] = {
                 "call_id": call_id,
                 "job_id": active.get("job_id"),
@@ -179,11 +292,11 @@ class TelemetryStore:
                 "cwd": cwd or active.get("cwd") or "",
                 "thread_id": thread_id or active.get("thread_id"),
                 "duration_ms": int(duration_ms),
-                "token_usage": token_usage,
+                "token_usage": dict(token_usage) if token_usage is not None else None,
                 "prompt_preview": active.get("prompt_preview") or "",
                 "summary_preview": redact_secrets(summary_preview or "")[:600],
-                "steps": [dict(step) for step in (active.get("steps") or [])[-8:]],
-                "changed_files": list(changed_files or []),
+                "steps": copied_steps,
+                "changed_files": normalized_files,
                 "diff_stat": redact_secrets(diff_stat or "")[:1500],
                 "error": redact_secrets(error)[:2000] if error else None,
             }
@@ -191,10 +304,12 @@ class TelemetryStore:
         return record
 
     def _invalidate_cache_locked(self) -> None:
+        """在持有内存锁的情况下清空历史记录缓存。"""
         self._cached_sig = None
         self._cached_records = []
 
     def _append_record_locked(self, record: dict[str, Any]) -> None:
+        """在跨进程文件锁保护下追加单条 JSONL 记录，超限时原子裁剪旧日志。"""
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with file_lock(self._lock_path):
@@ -214,6 +329,7 @@ class TelemetryStore:
             pass
 
     def _read_records_locked(self) -> list[dict[str, Any]]:
+        """读取并解析历史 JSONL 文件；若文件未变化则直接返回内存缓存副本。"""
         try:
             info = self.path.stat()
         except OSError:
@@ -227,13 +343,13 @@ class TelemetryStore:
         records: list[dict[str, Any]] = []
         try:
             for line in self.path.read_text(encoding="utf-8", errors="ignore").splitlines():
-                line = line.strip()
-                if not line:
+                stripped = line.strip()
+                if not stripped:
                     continue
                 try:
-                    item = json.loads(line)
+                    item: Any = json.loads(stripped)
                     if isinstance(item, dict):
-                        records.append(item)
+                        records.append(cast(dict[str, Any], item))
                 except ValueError:
                     continue
         except OSError:
@@ -243,26 +359,49 @@ class TelemetryStore:
         self._cached_records = records
         return list(records)
 
-    def get_snapshot(self, *, limit: int = 50, defaults: dict[str, Any] | None = None) -> dict[str, Any]:
+    def get_snapshot(
+        self,
+        *,
+        limit: int = 50,
+        defaults: Mapping[str, Any] | None = None,
+    ) -> TelemetrySnapshot:
+        """汇总当前活跃调用、近 7 天趋势、模型分布与历史调用列表，返回完整遥测快照。"""
         today = datetime.now().astimezone().date()
         today_str = today.isoformat()
-        daily = {}
+        daily: dict[str, DailyBucket] = {}
         for offset in range(6, -1, -1):
             day = today - timedelta(days=offset)
             day_str = day.isoformat()
-            daily[day_str] = {"date": day_str, "label": day.strftime("%m-%d"), "calls": 0, "tokens": 0, "failed": 0}
+            daily[day_str] = {
+                "date": day_str,
+                "label": day.strftime("%m-%d"),
+                "calls": 0,
+                "tokens": 0,
+                "failed": 0,
+            }
+
         with self._lock:
             now_mono = time.monotonic()
             active_calls: list[dict[str, Any]] = []
             for entry in self._active.values():
                 snap = dict(entry)
-                snap["steps"] = [dict(step) for step in entry["steps"]]
-                started = snap.pop("started_mono", now_mono)
+                raw_steps = entry.get("steps")
+                snap["steps"] = (
+                    [
+                        dict(cast(Mapping[str, Any], step))
+                        for step in cast(list[Any], raw_steps)
+                        if isinstance(step, Mapping)
+                    ]
+                    if isinstance(raw_steps, list)
+                    else []
+                )
+                started_raw = snap.pop("started_mono", now_mono)
+                started = float(started_raw) if isinstance(started_raw, (int, float)) else now_mono
                 snap["elapsed_ms"] = max(0, int((now_mono - started) * 1000))
                 active_calls.append(snap)
             records = self._read_records_locked()
 
-        active_calls.sort(key=lambda x: x.get("elapsed_ms", 0), reverse=True)
+        active_calls.sort(key=lambda item: _coerce_int(item.get("elapsed_ms")), reverse=True)
 
         total_calls = len(records)
         success_count = 0
@@ -273,7 +412,7 @@ class TelemetryStore:
         cached_input_tokens = 0
         output_tokens = 0
         reasoning_output_tokens = 0
-        model_buckets: dict[str, dict[str, Any]] = {}
+        model_buckets: dict[str, ModelStatsBucket] = {}
         durations: list[int] = []
 
         for rec in records:
@@ -282,27 +421,32 @@ class TelemetryStore:
                 success_count += 1
             else:
                 failed_count += 1
-            dur = int(rec.get("duration_ms") or 0)
+            dur = _coerce_int(rec.get("duration_ms"))
             total_duration_ms += dur
             durations.append(dur)
-            tu = rec.get("token_usage") or {}
-            t_tok = int(tu.get("total_tokens") or 0)
-            day_bucket = daily.get(rec.get("date"))
+
+            raw_tu = rec.get("token_usage")
+            tu: dict[str, Any] = cast(dict[str, Any], raw_tu) if isinstance(raw_tu, dict) else {}
+            t_tok = _coerce_int(tu.get("total_tokens"))
+            rec_date = rec.get("date")
+            day_bucket = daily.get(rec_date) if isinstance(rec_date, str) else None
             if day_bucket is not None:
                 day_bucket["calls"] += 1
                 day_bucket["tokens"] += t_tok
                 day_bucket["failed"] += int(not completed)
-            i_tok = int(tu.get("input_tokens") or 0)
-            c_tok = int(tu.get("cached_input_tokens") or 0)
-            o_tok = int(tu.get("output_tokens") or 0)
-            r_tok = int(tu.get("reasoning_output_tokens") or 0)
+
+            i_tok = _coerce_int(tu.get("input_tokens"))
+            c_tok = _coerce_int(tu.get("cached_input_tokens"))
+            o_tok = _coerce_int(tu.get("output_tokens"))
+            r_tok = _coerce_int(tu.get("reasoning_output_tokens"))
             total_tokens += t_tok
             input_tokens += i_tok
             cached_input_tokens += c_tok
             output_tokens += o_tok
             reasoning_output_tokens += r_tok
 
-            m_name = rec.get("model") or "unknown"
+            raw_model = rec.get("model")
+            m_name = raw_model if isinstance(raw_model, str) and raw_model else "unknown"
             bucket = model_buckets.setdefault(
                 m_name,
                 {
@@ -313,6 +457,7 @@ class TelemetryStore:
                     "total_tokens": 0,
                     "total_duration_ms": 0,
                     "efforts": {},
+                    "avg_duration_ms": 0,
                 },
             )
             bucket["calls"] += 1
@@ -322,12 +467,13 @@ class TelemetryStore:
                 bucket["failed"] += 1
             bucket["total_tokens"] += t_tok
             bucket["total_duration_ms"] += dur
-            eff = rec.get("reasoning_effort") or "unknown"
+            raw_eff = rec.get("reasoning_effort")
+            eff = raw_eff if isinstance(raw_eff, str) and raw_eff else "unknown"
             bucket["efforts"][eff] = bucket["efforts"].get(eff, 0) + 1
 
         by_model = sorted(model_buckets.values(), key=lambda b: (b["calls"], b["total_tokens"]), reverse=True)
-        for b in by_model:
-            b["avg_duration_ms"] = int(b["total_duration_ms"] / b["calls"]) if b["calls"] else 0
+        for bucket in by_model:
+            bucket["avg_duration_ms"] = int(bucket["total_duration_ms"] / bucket["calls"]) if bucket["calls"] else 0
 
         cache_hit_rate = round((cached_input_tokens / input_tokens) * 100, 1) if input_tokens > 0 else 0.0
         avg_duration_ms = int(total_duration_ms / total_calls) if total_calls else 0
@@ -353,10 +499,11 @@ class TelemetryStore:
                 "by_model": by_model,
             },
             "history": history,
-            "defaults": defaults or {},
+            "defaults": dict(defaults) if defaults is not None else {},
         }
 
-    def clear(self) -> dict[str, Any]:
+    def clear(self) -> TelemetryClearResult:
+        """在文件锁保护下清空本地历史遥测记录文件并失效内存缓存。"""
         with self._lock:
             try:
                 with file_lock(self._lock_path):
