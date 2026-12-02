@@ -100,8 +100,8 @@ codex-mcp --doctor
 | :--- | :--- | :--- | :--- |
 | `codex_list_models` | 只读查询 | Model | 列出本机可用 Codex 模型、推理等级与默认配置 |
 | `codex_ask` | 只读分析 | Model | 只读架构咨询、根因诊断与代码评审（强制 `read-only`） |
-| `codex_run_task` | 同步写入 | Model | 在工作区 `cwd` 同步执行编码任务，返回 `changed_files` 与 `diff_stat` |
-| `codex_start_task` | 异步任务 | Model | 后台启动长耗时任务并立即返回 `job_id` |
+| `codex_run_task` | 同步写入 | Model | 在工作区 `cwd` 同步执行短耗时编码任务（建议 2 分钟内），返回 `changed_files` 与 `diff_stat` |
+| `codex_start_task` | 异步任务 | Model | 后台启动长耗时任务（如脚手架、`uv sync`、大型重构，避免触碰客户端 3 分钟超时）并立即返回 `job_id` |
 | `codex_task_status` | 状态查询 | Model | 查询异步任务进度、模型与最终结果 |
 | `codex_cancel_task` | 任务控制 | Model + App | 中断运行中的异步任务 |
 | `codex_manage_threads` | 会话管理 | Model | 列出活跃线程、关闭指定线程或重置 `app-server` |
@@ -126,11 +126,36 @@ codex-mcp --doctor
 | `CODEX_MCP_UI_DIR` | 包内 `ui_dist/` | 开发调试时覆盖内置 UI HTML 产物目录 |
 | `CODEX_DEFAULT_TIMEOUT_SEC` | `ask=600` / `run=900` / `start=1800` | 覆盖默认空闲超时秒数（收到进度事件时会自动续期） |
 
+## 多 Agent 运行时缓存隔离（`.agents-runtime/`）
+
+当 **Codex**（尤其是 Windows `elevated` 沙箱）与 **Antigravity** 在同一项目工作区交替运行 `pytest` / `ruff` 时，共用默认的 `.pytest_cache` / `.ruff_cache` 可能触发 Windows 跨沙箱 ACL 权限冲突（`[WinError 5]`）。推荐按 Agent 名称在工作区内隔离工具缓存：
+
+```text
+<project>/
+└── .agents-runtime/
+    ├── codex/        # pytest / ruff 缓存（仅 Codex 读写）
+    └── antigravity/  # pytest / ruff 缓存（仅 Antigravity 读写）
+```
+
+- **服务端内置兜底**：`src/codex_mcp/git_audit.py` 默认忽略任意层级的 `.agents-runtime/` 目录，不会将其计入 `changed_files` 或 `diff_stat`。
+- **全局 Git 忽略**（一次配置，对所有仓库生效，避免污染 `git status`）：
+  在 `~/.gitignore_global` 写入 `.agents-runtime/`，并执行：
+  ```powershell
+  git config --global core.excludesFile ~/.gitignore_global
+  ```
+- **Codex 全局配置**（`~/.codex/config.toml`）：保持 `UV_CACHE_DIR` / `TEMP` / `TMP` 指向全局授权目录，将项目级测试与 lint 缓存隔离到 `.agents-runtime/codex/`：
+  ```toml
+  [shell_environment_policy.set]
+  RUFF_CACHE_DIR = '.agents-runtime/codex/ruff'
+  PYTEST_ADDOPTS = '-o cache_dir=.agents-runtime/codex/pytest'
+  ```
+- **Antigravity 全局规则**（`~/.gemini/GEMINI.md`）：约定直接运行 `pytest` / `ruff` 时路由到 `.agents-runtime/antigravity/`（例如 `pytest -o cache_dir=.agents-runtime/antigravity/pytest`、`ruff check --cache-dir .agents-runtime/antigravity/ruff`）。
+
 ## v3.0.0 安全加固摘要
 
 - **默认不自动放行写操作**：插件 `mcp_config.json` 严格遵循 Antigravity Schema，不对 `codex_run_task`、`codex_start_task`、`codex_clear_telemetry` 预设自动批准；写任务工具均标记 `destructiveHint: true`。
 - **只读 / 写入线程严格隔离**：`thread/resume` 校验 `sandbox` 与规范化 `cwd` 一致性，`codex_ask` 无法复用 `workspace-write` 线程。
-- **工作区边界与子进程环境裁剪**：支持 `CODEX_ALLOWED_ROOTS` 限制工作目录范围；拉起 `codex app-server` 时默认剥离 `OPENAI_API_KEY`、`CODEX_API_KEY` 及常见宿主机凭据环境变量（`AWS_*`、`GITHUB_TOKEN`、`GH_TOKEN`、`*_SECRET`、`*_TOKEN` 等）。
+- **工作区边界与子进程环境裁剪**：支持 `CODEX_ALLOWED_ROOTS` 限制工作目录范围；拉起 `codex app-server` 时默认剥离 `OPENAI_API_KEY`、`CODEX_API_KEY`、常见宿主机凭据环境变量（`AWS_*`、`GITHUB_TOKEN`、`GH_TOKEN`、`*_SECRET`、`*_TOKEN` 等）以及 MCP 自身包装变量（`UV_RUN_RECURSION_DEPTH`、`VIRTUAL_ENV` 与插件自身 `PYTHONPATH`），同时完整保留 `UV_CACHE_DIR`/`TEMP`/`TMP`。
 - **本地存储与 UI 加固**：遥测日志对常见凭据片段脱敏，采用跨平台文件锁与原子写入（POSIX `0600`）；UI 单文件产物内置严格 CSP，并拦截 UNC 路径与相对路径越界跳转。
 
 ## 开发测试与 UI 构建
