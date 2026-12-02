@@ -232,11 +232,15 @@ html:not([data-ready="1"]) *, html:not([data-ready="1"]) *::before, html:not([da
 html, body {
   margin: 0;
   padding: 0;
+  width: 100%;
+  max-width: 100%;
+  overflow-x: hidden;
   background: var(--fg-bg);
   color: var(--fg-text);
   font: 13px/1.5 var(--fg-sans);
   -webkit-font-smoothing: antialiased;
 }
+#app { width: 100%; min-width: 0; }
 .mono { font-family: var(--fg-mono); }
 .tabular { font-variant-numeric: tabular-nums; }
 .muted { color: var(--fg-muted); }
@@ -411,16 +415,17 @@ html, body {
 .file-dir { color: var(--fg-subtle); }
 .file-name { color: var(--fg-text); font-weight: 600; }
 
-.steps-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
-.step-arrow { color: var(--fg-subtle); font-size: 11px; }
+.steps-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; min-width: 0; }
+.step-arrow { color: var(--fg-subtle); font-size: 11px; flex: none; }
 .step-pill {
   display: inline-flex; align-items: center; gap: 5px;
   padding: 2px 8px; border-radius: 8px;
   background: var(--fg-surface-2); border: 1px solid var(--fg-border);
-  color: var(--fg-muted); font-size: 11px; max-width: 100%;
+  color: var(--fg-muted); font-size: 11px; max-width: 100%; min-width: 0; overflow: hidden;
 }
+.step-pill > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .step-pill.is-latest { color: var(--fg-text); border-color: var(--fg-border-strong); }
-.step-time { color: var(--fg-subtle); font-size: 10px; }
+.step-time { color: var(--fg-subtle); font-size: 10px; flex: none; }
 
 .detail-pre {
   margin: 0; padding: 10px 12px; border-radius: var(--fg-radius-sm);
@@ -435,7 +440,7 @@ html, body {
   padding: 10px 12px; border-radius: var(--fg-radius-sm);
   background: var(--fg-surface-2); border: 1px solid var(--fg-border);
   font-size: 12.5px; line-height: 1.6; color: var(--fg-text);
-  display: grid; gap: 7px;
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 7px; min-width: 0; overflow-wrap: anywhere;
 }
 .md-body p, .md-body ul { margin: 0; }
 .md-body ul { padding-left: 18px; display: grid; gap: 3px; color: var(--fg-muted); }
@@ -458,9 +463,13 @@ html, body {
 `;var oS=`
 ${ly}
 body { padding: 10px; }
-.sb-card { display: grid; gap: 11px; padding: 13px 14px; }
-.sb-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.sb-head-left { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.sb-card {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 11px;
+  width: 100%; max-width: 100%; padding: 13px 14px; overflow: hidden;
+}
+.sb-card > * { min-width: 0; }
+.sb-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.sb-head-left { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; min-width: 0; }
 .sb-head-title { font-size: 12px; font-weight: 600; color: var(--fg-muted); }
 .sb-badge {
   display: inline-flex; align-items: center; justify-content: center;
@@ -472,27 +481,33 @@ body { padding: 10px; }
   padding: 2px 8px; border-radius: 999px;
   font-size: 11px; font-weight: 600;
 }
-.sb-hero { display: flex; align-items: center; gap: 11px; }
+.sb-hero { display: flex; align-items: center; gap: 11px; min-width: 0; }
 .sb-orb { width: 38px; height: 38px; flex: none; display: grid; place-items: center; }
-.sb-info { flex: 1; min-width: 0; display: grid; gap: 2px; }
-.sb-title-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
-.sb-title { font-size: 14px; font-weight: 650; color: var(--fg-text); letter-spacing: -0.01em; }
-.sb-meta { font-size: 11.5px; color: var(--fg-muted); flex: none; }
-.sb-prompt { font-size: 12px; color: var(--fg-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sb-info { flex: 1; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; }
+.sb-title-row { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px; min-width: 0; }
+.sb-title { font-size: 14px; font-weight: 650; color: var(--fg-text); letter-spacing: -0.01em; min-width: 0; }
+.sb-meta {
+  font-size: 11.5px; color: var(--fg-muted); flex: 0 1 auto;
+  min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.sb-prompt {
+  font-size: 12px; color: var(--fg-muted);
+  min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 
-.dot-progress { display: flex; align-items: center; gap: 6px; padding: 2px 0; }
+.dot-progress { display: flex; align-items: center; gap: 6px; padding: 2px 0; min-width: 0; width: 100%; }
 .dot-pill {
   height: 6px; border-radius: 999px; background: var(--fg-text); opacity: 0.78;
   transition: width 280ms cubic-bezier(.22,1,.36,1), background 200ms ease;
 }
 .dot-pill.is-done { background: var(--fg-ok); opacity: 0.86; }
 .dot-pill.is-failed { background: var(--fg-err); opacity: 0.86; }
-.dot-ticks { display: flex; flex: 1; justify-content: space-between; align-items: center; gap: 4px; }
-.dot-tick { width: 3.5px; height: 3.5px; border-radius: 50%; background: var(--fg-border-strong); }
+.dot-ticks { display: flex; flex: 1; min-width: 0; justify-content: space-between; align-items: center; gap: 4px; }
+.dot-tick { width: 3.5px; height: 3.5px; border-radius: 50%; background: var(--fg-border-strong); flex: none; }
 
-.step-list { display: grid; gap: 3px; }
+.step-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; min-width: 0; }
 .step-item {
-  display: flex; align-items: center; gap: 8px;
+  display: flex; align-items: center; gap: 8px; min-width: 0; overflow: hidden;
   padding: 5px 8px; border-radius: 8px;
   font-size: 12px; color: var(--fg-muted);
   transition: background 160ms ease, color 160ms ease;
@@ -502,8 +517,9 @@ body { padding: 10px; }
 .step-icon.is-pulse { animation: sb-pulse 1.5s ease-in-out infinite; }
 @keyframes sb-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.42; } }
 .step-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.step-ts { flex: none; font-size: 10.5px; }
 
-.sb-files { display: grid; gap: 6px; padding-top: 2px; }
+.sb-files { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; padding-top: 2px; min-width: 0; }
 .sb-files-title { font-size: 11px; font-weight: 600; color: var(--fg-subtle); }
 .sb-err {
   padding: 8px 10px; border-radius: var(--fg-radius-sm);
@@ -511,10 +527,11 @@ body { padding: 10px; }
   color: var(--fg-err); font-size: 11.5px; overflow-wrap: anywhere;
 }
 .sb-foot {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px; min-width: 0;
   padding-top: 9px; border-top: 1px solid var(--fg-border);
   font-size: 11.5px; color: var(--fg-subtle);
 }
+.sb-foot > span { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 `,py=document.createElement("style");py.textContent=oS;document.head.append(py);var my=document.getElementById("app"),sr=new yu({name:"Codex Status",version:"3.0.0"},{}),co=null,wt=null,an=null,xu=null,af="idle",sf="",uo="",cf="";function aS(e){switch(e){case"coding":return"var(--fg-info)";case"executing":return"var(--fg-warn)";case"completed":return"var(--fg-ok)";case"failed":return"var(--fg-err)";case"connecting":case"thinking":return"var(--fg-accent)";default:return"var(--fg-muted)"}}function sS(e){switch(e){case"connecting":return W("phaseConnecting");case"thinking":return W("phaseThinking");case"coding":return W("phaseCoding");case"executing":return W("phaseExecuting");case"completed":return W("phaseCompleted");case"failed":return W("phaseFailed");default:return W("phaseIdle")}}function uf(e,t){switch(e){case"connecting":return W("orbWaiting",{time:t});case"thinking":return W("orbThinking",{time:t});case"coding":return W("orbCoding",{time:t});case"executing":return W("orbExecuting",{time:t});case"completed":return W("orbCompleted");case"failed":return W("orbFailed");default:return W("orbIdle")}}function fy(){wt?.destroy(),wt=null,cf="",my.innerHTML=`
     <section class="fg-shell sb-card" id="sb-card">
       <div class="sb-head">
@@ -551,7 +568,7 @@ body { padding: 10px; }
       </div>`);if(l&&(l.textContent=e.prompt_preview||e.progress_note||tf(e.cwd),l.title=e.prompt_preview||e.cwd||""),f){let T=x.slice(-6);f.innerHTML=T.length?`<div class="step-list">${T.map((C,F)=>{let A=t&&F===T.length-1,ie=A?ey(C.kind):Ce.check;return`<div class="step-item ${A?"is-active":""}">
               <span class="step-icon ${A?"is-pulse":""}" style="color:${A?w:"var(--fg-ok)"};">${ie}</span>
               <span class="step-label" title="${ue(C.label)}">${ue(C.label)}</span>
-              <span class="mono subtle" style="font-size:10.5px;">${ue(oy(C.ts))}</span>
+              <span class="mono subtle step-ts">${ue(oy(C.ts))}</span>
             </div>`}).join("")}</div>`:""}if(g&&(g.innerHTML=!t&&e.changed_files?.length?`<div class="sb-files"><span class="sb-files-title">${ue(W("sidebarFilesLabel"))}</span>${cy(e.changed_files)}</div>`:""),m&&(m.innerHTML=e.error?`<div class="sb-err">${ue(e.error)}</div>`:""),b){let T=[e.sandbox,e.token_usage?`${iy(e.token_usage.total_tokens)} tok`:""].filter(Boolean).join(" \xB7 "),C=t&&e.job_id?`<button type="button" class="btn btn-danger" data-cancel="${ue(e.job_id)}">${ue(W("cancel"))}</button>`:`<span>${ue(tf(e.cwd))}</span>`;b.innerHTML=`<span>${ue(T||e.tool)}</span>${C}`}}function lf(e=!1){if(!co)return;let t=co.active_calls[0];if(t){dy(t,!0,e);return}let i=co.history[0]||null;dy(i,!1,e)}async function ku(){try{let e=await sr.callServerTool({name:"codex_get_telemetry",arguments:{limit:5}}),t=nf(e);t&&(co=t,lf())}catch{}}my.addEventListener("click",async e=>{let t=e.target.closest("button");if(t){if(t.hasAttribute("data-toggle-lang")){Qb();return}if(t.id==="sb-copy-thread"&&uo){await of(uo,"Thread ID"),sy(t);return}if(t.dataset.file){await uy(sr,sf,t.dataset.file);return}t.dataset.cancel&&(t.disabled=!0,t.textContent=W("cancelling"),await sr.callServerTool({name:"codex_cancel_task",arguments:{job_id:t.dataset.cancel}}),ao(W("cancelledToast")),await ku())}});Yb(()=>fy());window.setInterval(()=>{if(document.hidden||an===null||!xu)return;let e=document.getElementById("sb-title");if(!e)return;let t=_u(performance.now()-an);e.textContent=uf(af,t)},250);window.setInterval(()=>{document.hidden||ku()},2500);document.addEventListener("visibilitychange",()=>{document.hidden||ku()});sr.ontoolresult=e=>{let t=nf(e);t&&(co=t,lf())};sr.onhostcontextchanged=e=>{rf(e),wt?.redraw()};fy();await sr.connect();rf(sr.getHostContext());wt?.redraw();ku();
 
 </script>

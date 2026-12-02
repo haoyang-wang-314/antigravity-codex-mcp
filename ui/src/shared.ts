@@ -619,11 +619,15 @@ html:not([data-ready="1"]) *, html:not([data-ready="1"]) *::before, html:not([da
 html, body {
   margin: 0;
   padding: 0;
+  width: 100%;
+  max-width: 100%;
+  overflow-x: hidden;
   background: var(--fg-bg);
   color: var(--fg-text);
   font: 13px/1.5 var(--fg-sans);
   -webkit-font-smoothing: antialiased;
 }
+#app { width: 100%; min-width: 0; }
 .mono { font-family: var(--fg-mono); }
 .tabular { font-variant-numeric: tabular-nums; }
 .muted { color: var(--fg-muted); }
@@ -798,16 +802,17 @@ html, body {
 .file-dir { color: var(--fg-subtle); }
 .file-name { color: var(--fg-text); font-weight: 600; }
 
-.steps-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
-.step-arrow { color: var(--fg-subtle); font-size: 11px; }
+.steps-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; min-width: 0; }
+.step-arrow { color: var(--fg-subtle); font-size: 11px; flex: none; }
 .step-pill {
   display: inline-flex; align-items: center; gap: 5px;
   padding: 2px 8px; border-radius: 8px;
   background: var(--fg-surface-2); border: 1px solid var(--fg-border);
-  color: var(--fg-muted); font-size: 11px; max-width: 100%;
+  color: var(--fg-muted); font-size: 11px; max-width: 100%; min-width: 0; overflow: hidden;
 }
+.step-pill > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .step-pill.is-latest { color: var(--fg-text); border-color: var(--fg-border-strong); }
-.step-time { color: var(--fg-subtle); font-size: 10px; }
+.step-time { color: var(--fg-subtle); font-size: 10px; flex: none; }
 
 .detail-pre {
   margin: 0; padding: 10px 12px; border-radius: var(--fg-radius-sm);
@@ -822,7 +827,7 @@ html, body {
   padding: 10px 12px; border-radius: var(--fg-radius-sm);
   background: var(--fg-surface-2); border: 1px solid var(--fg-border);
   font-size: 12.5px; line-height: 1.6; color: var(--fg-text);
-  display: grid; gap: 7px;
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 7px; min-width: 0; overflow-wrap: anywhere;
 }
 .md-body p, .md-body ul { margin: 0; }
 .md-body ul { padding-left: 18px; display: grid; gap: 3px; color: var(--fg-muted); }

@@ -25,9 +25,13 @@ import {
 const SIDEBAR_CSS = `
 ${FROSTED_BASE_CSS}
 body { padding: 10px; }
-.sb-card { display: grid; gap: 11px; padding: 13px 14px; }
-.sb-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.sb-head-left { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.sb-card {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 11px;
+  width: 100%; max-width: 100%; padding: 13px 14px; overflow: hidden;
+}
+.sb-card > * { min-width: 0; }
+.sb-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.sb-head-left { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; min-width: 0; }
 .sb-head-title { font-size: 12px; font-weight: 600; color: var(--fg-muted); }
 .sb-badge {
   display: inline-flex; align-items: center; justify-content: center;
@@ -39,27 +43,33 @@ body { padding: 10px; }
   padding: 2px 8px; border-radius: 999px;
   font-size: 11px; font-weight: 600;
 }
-.sb-hero { display: flex; align-items: center; gap: 11px; }
+.sb-hero { display: flex; align-items: center; gap: 11px; min-width: 0; }
 .sb-orb { width: 38px; height: 38px; flex: none; display: grid; place-items: center; }
-.sb-info { flex: 1; min-width: 0; display: grid; gap: 2px; }
-.sb-title-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
-.sb-title { font-size: 14px; font-weight: 650; color: var(--fg-text); letter-spacing: -0.01em; }
-.sb-meta { font-size: 11.5px; color: var(--fg-muted); flex: none; }
-.sb-prompt { font-size: 12px; color: var(--fg-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sb-info { flex: 1; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; }
+.sb-title-row { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px; min-width: 0; }
+.sb-title { font-size: 14px; font-weight: 650; color: var(--fg-text); letter-spacing: -0.01em; min-width: 0; }
+.sb-meta {
+  font-size: 11.5px; color: var(--fg-muted); flex: 0 1 auto;
+  min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.sb-prompt {
+  font-size: 12px; color: var(--fg-muted);
+  min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 
-.dot-progress { display: flex; align-items: center; gap: 6px; padding: 2px 0; }
+.dot-progress { display: flex; align-items: center; gap: 6px; padding: 2px 0; min-width: 0; width: 100%; }
 .dot-pill {
   height: 6px; border-radius: 999px; background: var(--fg-text); opacity: 0.78;
   transition: width 280ms cubic-bezier(.22,1,.36,1), background 200ms ease;
 }
 .dot-pill.is-done { background: var(--fg-ok); opacity: 0.86; }
 .dot-pill.is-failed { background: var(--fg-err); opacity: 0.86; }
-.dot-ticks { display: flex; flex: 1; justify-content: space-between; align-items: center; gap: 4px; }
-.dot-tick { width: 3.5px; height: 3.5px; border-radius: 50%; background: var(--fg-border-strong); }
+.dot-ticks { display: flex; flex: 1; min-width: 0; justify-content: space-between; align-items: center; gap: 4px; }
+.dot-tick { width: 3.5px; height: 3.5px; border-radius: 50%; background: var(--fg-border-strong); flex: none; }
 
-.step-list { display: grid; gap: 3px; }
+.step-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; min-width: 0; }
 .step-item {
-  display: flex; align-items: center; gap: 8px;
+  display: flex; align-items: center; gap: 8px; min-width: 0; overflow: hidden;
   padding: 5px 8px; border-radius: 8px;
   font-size: 12px; color: var(--fg-muted);
   transition: background 160ms ease, color 160ms ease;
@@ -69,8 +79,9 @@ body { padding: 10px; }
 .step-icon.is-pulse { animation: sb-pulse 1.5s ease-in-out infinite; }
 @keyframes sb-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.42; } }
 .step-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.step-ts { flex: none; font-size: 10.5px; }
 
-.sb-files { display: grid; gap: 6px; padding-top: 2px; }
+.sb-files { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; padding-top: 2px; min-width: 0; }
 .sb-files-title { font-size: 11px; font-weight: 600; color: var(--fg-subtle); }
 .sb-err {
   padding: 8px 10px; border-radius: var(--fg-radius-sm);
@@ -78,10 +89,11 @@ body { padding: 10px; }
   color: var(--fg-err); font-size: 11.5px; overflow-wrap: anywhere;
 }
 .sb-foot {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px; min-width: 0;
   padding-top: 9px; border-top: 1px solid var(--fg-border);
   font-size: 11.5px; color: var(--fg-subtle);
 }
+.sb-foot > span { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 `;
 
 const style = document.createElement("style");
@@ -333,7 +345,7 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
             return `<div class="step-item ${active ? "is-active" : ""}">
               <span class="step-icon ${active ? "is-pulse" : ""}" style="color:${iconColor};">${iconHtml}</span>
               <span class="step-label" title="${escapeHtml(step.label)}">${escapeHtml(step.label)}</span>
-              <span class="mono subtle" style="font-size:10.5px;">${escapeHtml(formatClockTime(step.ts))}</span>
+              <span class="mono subtle step-ts">${escapeHtml(formatClockTime(step.ts))}</span>
             </div>`;
           })
           .join("")}</div>`
