@@ -8,6 +8,13 @@ version = "1.1.0"
 description = "Zero-dependency local OpenAI Codex MCP server & live Frosted Graphite MCP App monitor for Google Antigravity Orchestrator."
 readme = "README.md"
 license = { text = "MIT" }
+authors = [
+    { name = "poliucode" },
+    { name = "haoyang-wang-314" },
+]
+maintainers = [
+    { name = "haoyang-wang-314" },
+]
 requires-python = ">=3.11"
 dependencies = []
 keywords = ["mcp", "mcp-server", "mcp-apps", "openai-codex", "antigravity", "orchestrator"]

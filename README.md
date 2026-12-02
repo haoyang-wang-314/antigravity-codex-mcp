@@ -179,3 +179,11 @@ uv run ruff check src tests
 # 修改 ui/src/ 后重新打包单文件 UI（输出至 src/codex_mcp/ui_dist/）
 cd ui && npm install && npm run build
 ```
+
+## 开源许可、致谢与贡献者
+
+本项目基于 [poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp) 进行二次开发与持续演进，遵循 **MIT License**（完整版权与许可条款详见 [LICENSE](./LICENSE)）。
+
+- **上游原作者**：[@poliucode](https://github.com/poliucode)
+- **Fork 维护者 / 贡献者**：[@haoyang-wang-314](https://github.com/haoyang-wang-314)
+- **AI 协作贡献者**：**Google Antigravity**（辅助跨平台插件现代化改造、安全加固、UI 卡片溢出修复、端到端测试验收与文档维护）
