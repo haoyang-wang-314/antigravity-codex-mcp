@@ -1,7 +1,7 @@
 import { App } from "@modelcontextprotocol/ext-apps";
 import { onLangChange, t, toggleLang } from "./i18n.js";
 import { ICONS, stepKindIcon } from "./icons.js";
-import { ParticleOrb, phaseBadgeLabel, phaseColor, phaseTitle, resolveOrbPhase, type OrbState } from "./particle-orb.js";
+import { ParticleOrb, resolveOrbPhase, type OrbState } from "./particle-orb.js";
 import {
   applyThemeFromContext,
   callToolOrThrow,
@@ -15,7 +15,6 @@ import {
   formatTokens,
   FROSTED_BASE_CSS,
   handleCancelTaskClick,
-  isTelemetrySnapshot,
   openFileInAuxPane,
   renderFileChips,
   renderLangButton,
@@ -104,7 +103,7 @@ style.textContent = SIDEBAR_CSS;
 document.head.append(style);
 
 const root = document.getElementById("app") as HTMLDivElement;
-const app = new App({ name: "Codex Status", version: "1.1.1" }, {});
+const app = new App({ name: "Codex Status", version: "1.1.0" }, {});
 
 let snapshot: TelemetrySnapshot | null = null;
 let orb: ParticleOrb | null = null;
@@ -114,6 +113,62 @@ let livePhase: OrbState = "idle";
 let currentCwd = "";
 let currentThreadId = "";
 let lastRenderSig = "";
+
+function phaseColor(phase: OrbState): string {
+  switch (phase) {
+    case "coding":
+      return "var(--fg-info)";
+    case "executing":
+      return "var(--fg-warn)";
+    case "completed":
+      return "var(--fg-ok)";
+    case "failed":
+      return "var(--fg-err)";
+    case "connecting":
+    case "thinking":
+      return "var(--fg-accent)";
+    default:
+      return "var(--fg-muted)";
+  }
+}
+
+function phaseBadgeLabel(phase: OrbState): string {
+  switch (phase) {
+    case "connecting":
+      return t("phaseConnecting");
+    case "thinking":
+      return t("phaseThinking");
+    case "coding":
+      return t("phaseCoding");
+    case "executing":
+      return t("phaseExecuting");
+    case "completed":
+      return t("phaseCompleted");
+    case "failed":
+      return t("phaseFailed");
+    default:
+      return t("phaseIdle");
+  }
+}
+
+function phaseTitle(phase: OrbState, elapsed: string): string {
+  switch (phase) {
+    case "connecting":
+      return t("orbWaiting", { time: elapsed });
+    case "thinking":
+      return t("orbThinking", { time: elapsed });
+    case "coding":
+      return t("orbCoding", { time: elapsed });
+    case "executing":
+      return t("orbExecuting", { time: elapsed });
+    case "completed":
+      return t("orbCompleted");
+    case "failed":
+      return t("orbFailed");
+    default:
+      return t("orbIdle");
+  }
+}
 
 // 挂载侧栏外框骨架与高清粒子球画布，语言切换时重建骨架
 function mountShell(): void {
@@ -339,8 +394,8 @@ function renderState(force = false): void {
 async function fetchTelemetry(): Promise<void> {
   try {
     const res = await callToolOrThrow(app, "codex_get_telemetry", { limit: 5 });
-    const data = extractStructuredPayload<unknown>(res);
-    if (isTelemetrySnapshot(data)) {
+    const data = extractStructuredPayload<TelemetrySnapshot>(res);
+    if (data) {
       snapshot = data;
       renderState();
     }
@@ -391,12 +446,10 @@ document.addEventListener("visibilitychange", () => {
 });
 
 app.ontoolresult = (result) => {
-  const data = extractStructuredPayload<unknown>(result);
-  if (isTelemetrySnapshot(data)) {
+  const data = extractStructuredPayload<TelemetrySnapshot>(result);
+  if (data) {
     snapshot = data;
     renderState();
-  } else {
-    void fetchTelemetry();
   }
 };
 

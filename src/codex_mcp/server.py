@@ -435,59 +435,22 @@ def _encoded_size(data: Any) -> int:
     return len(json.dumps(data, ensure_ascii=False).encode("utf-8"))
 
 
-def _trim_task_payload(
-    obj: dict[str, Any],
-    *,
-    text_limit: int,
-    diff_limit: int,
-    files_limit: int,
-    text_suffix: str,
-) -> None:
-    """就地裁剪单个任务载荷中的 `text`、`diff_stat`、`changed_files` 与长错误信息。"""
-    text_val = obj.get("text")
-    if isinstance(text_val, str) and len(text_val) > text_limit:
-        obj["text"] = text_val[:text_limit] + text_suffix
-        obj["text_truncated"] = True
-    diff_val = obj.get("diff_stat")
-    if isinstance(diff_val, str) and len(diff_val) > diff_limit:
-        obj["diff_stat"] = diff_val[:diff_limit] + "\n...[truncated]"
-    files_val = obj.get("changed_files")
-    if isinstance(files_val, list) and len(cast(list[Any], files_val)) > files_limit:
-        obj["changed_files"] = cast(list[Any], files_val)[:files_limit]
-        obj["changed_files_truncated"] = True
-
-
-def _shrink_files_to_budget(bounded: dict[str, Any], target: dict[str, Any]) -> None:
-    """按字节预算从尾部收缩指定载荷中的 `changed_files` 列表。"""
-    files_val = target.get("changed_files")
-    if isinstance(files_val, list):
-        files_list = list(cast(list[Any], files_val))
-        target["changed_files"] = files_list
-        while files_list and _encoded_size(bounded) > MAX_STRUCTURED_BYTES:
-            files_list.pop()
-            target["changed_files_truncated"] = True
-
-
 def _bound_structured_content(data: dict[str, Any]) -> dict[str, Any]:
-    """按分级裁剪策略将 `structuredContent`（含异步任务嵌套 `result`）严格控制在 `MAX_STRUCTURED_BYTES` 以内。"""
+    """按分级裁剪策略将 `structuredContent` 控制在 `MAX_STRUCTURED_BYTES` 以内。"""
     if _encoded_size(data) <= MAX_STRUCTURED_BYTES:
         return data
 
     bounded = dict(data)
-    nested_result: dict[str, Any] | None = None
-    raw_result = bounded.get("result")
-    if isinstance(raw_result, dict):
-        nested_result = dict(cast(dict[str, Any], raw_result))
-        bounded["result"] = nested_result
-
-    # 第一阶段：裁剪顶层与嵌套 result 的大文本、diff 与文件列表
-    _trim_task_payload(
-        bounded, text_limit=8000, diff_limit=4000, files_limit=200, text_suffix="\n...[truncated for UI]"
-    )
-    if nested_result is not None:
-        _trim_task_payload(
-            nested_result, text_limit=8000, diff_limit=4000, files_limit=200, text_suffix="\n...[truncated for UI]"
-        )
+    text_val = bounded.get("text")
+    if isinstance(text_val, str) and len(text_val) > 8000:
+        bounded["text"] = text_val[:8000] + "\n...[truncated for UI]"
+    diff_val = bounded.get("diff_stat")
+    if isinstance(diff_val, str) and len(diff_val) > 4000:
+        bounded["diff_stat"] = diff_val[:4000] + "\n...[truncated]"
+    files_val = bounded.get("changed_files")
+    if isinstance(files_val, list) and len(cast(list[Any], files_val)) > 200:
+        bounded["changed_files"] = cast(list[Any], files_val)[:200]
+        bounded["changed_files_truncated"] = True
 
     if _encoded_size(bounded) <= MAX_STRUCTURED_BYTES:
         return bounded
@@ -522,96 +485,22 @@ def _bound_structured_content(data: dict[str, Any]) -> dict[str, Any]:
     if _encoded_size(bounded) <= MAX_STRUCTURED_BYTES:
         return bounded
 
-    # 第三阶段：激进截断顶层与嵌套 result 的正文、diff、文件列表、步骤与错误字段
-    _trim_task_payload(bounded, text_limit=1000, diff_limit=500, files_limit=50, text_suffix="\n...[truncated]")
-    _shrink_files_to_budget(bounded, bounded)
-    if nested_result is not None:
-        _trim_task_payload(
-            nested_result, text_limit=1000, diff_limit=500, files_limit=50, text_suffix="\n...[truncated]"
-        )
-        _shrink_files_to_budget(bounded, nested_result)
+    # 第三阶段：激进截断正文字段与变更文件列表，保证总体积不越界
+    text_val = bounded.get("text")
+    if isinstance(text_val, str) and len(text_val) > 1000:
+        bounded["text"] = text_val[:1000] + "\n...[truncated]"
+    diff_val = bounded.get("diff_stat")
+    if isinstance(diff_val, str) and len(diff_val) > 500:
+        bounded["diff_stat"] = diff_val[:500] + "\n...[truncated]"
+    files_val = bounded.get("changed_files")
+    if isinstance(files_val, list):
+        files_list = list(cast(list[Any], files_val))
+        bounded["changed_files"] = files_list
+        while files_list and _encoded_size(bounded) > MAX_STRUCTURED_BYTES:
+            files_list.pop()
+            bounded["changed_files_truncated"] = True
 
-    if _encoded_size(bounded) <= MAX_STRUCTURED_BYTES:
-        return bounded
-
-    # 第四阶段：裁剪辅助长字段并在极端情况下回退到保证不越界的最小封包
-    if isinstance(bounded.get("active_calls"), list):
-        compact_active: list[dict[str, Any]] = []
-        for raw_call in cast(list[Any], bounded["active_calls"]):
-            if not isinstance(raw_call, dict):
-                continue
-            call_copy = dict(cast(dict[str, Any], raw_call))
-            call_copy["steps"] = []
-            for field, limit in (("prompt_preview", 120), ("progress_note", 120)):
-                field_val = call_copy.get(field)
-                if isinstance(field_val, str) and len(field_val) > limit:
-                    call_copy[field] = field_val[:limit] + "..."
-            compact_active.append(call_copy)
-        bounded["active_calls"] = compact_active
-        while compact_active and _encoded_size(bounded) > MAX_STRUCTURED_BYTES:
-            compact_active.pop()
-            bounded["active_calls_truncated"] = True
-
-    bounded.pop("steps", None)
-    for field, limit in (("progress_note", 200), ("error", 1000)):
-        val = bounded.get(field)
-        if isinstance(val, str) and len(val) > limit:
-            bounded[field] = val[:limit] + "...[truncated]"
-    if nested_result is not None and _encoded_size(bounded) > MAX_STRUCTURED_BYTES:
-        bounded["result"] = {
-            "status": _as_str(nested_result.get("status")),
-            "thread_id": (_as_str(nested_result.get("thread_id")) or "")[:256] or None,
-            "turn_id": (_as_str(nested_result.get("turn_id")) or "")[:256] or None,
-            "model": (_as_str(nested_result.get("model")) or "")[:256] or None,
-            "reasoning_effort": (_as_str(nested_result.get("reasoning_effort")) or "")[:64] or None,
-            "truncated": True,
-        }
-        bounded["structured_content_truncated"] = True
-
-    if _encoded_size(bounded) <= MAX_STRUCTURED_BYTES:
-        return bounded
-
-    # 若为遥测快照结构，优先保留面板可渲染的最小合法快照骨架
-    if "active_calls" in bounded and "history" in bounded and isinstance(bounded.get("stats"), dict):
-        stats = _as_dict(bounded.get("stats"))
-        telemetry_minimal: dict[str, Any] = {
-            "active_calls": [],
-            "stats": {
-                "today_calls": stats.get("today_calls", 0),
-                "total_calls": stats.get("total_calls", 0),
-                "success_count": stats.get("success_count", 0),
-                "failed_count": stats.get("failed_count", 0),
-                "avg_duration_ms": stats.get("avg_duration_ms", 0),
-                "p95_duration_ms": stats.get("p95_duration_ms", 0),
-                "daily_7d": [],
-                "total_tokens": stats.get("total_tokens", 0),
-                "input_tokens": stats.get("input_tokens", 0),
-                "cached_input_tokens": stats.get("cached_input_tokens", 0),
-                "output_tokens": stats.get("output_tokens", 0),
-                "reasoning_output_tokens": stats.get("reasoning_output_tokens", 0),
-                "cache_hit_rate": stats.get("cache_hit_rate", 0.0),
-                "by_model": [],
-            },
-            "history": [],
-            "defaults": {},
-            "structured_content_truncated": True,
-        }
-        if _encoded_size(telemetry_minimal) <= MAX_STRUCTURED_BYTES:
-            return telemetry_minimal
-
-    minimal: dict[str, Any] = {}
-    for key in ("job_id", "status", "model", "reasoning_effort", "sandbox", "thread_id", "turn_id", "elapsed_ms"):
-        if key not in bounded:
-            continue
-        val = bounded[key]
-        if isinstance(val, str):
-            minimal[key] = val[:256]
-        elif isinstance(val, (int, float, bool)) or val is None:
-            minimal[key] = val
-    minimal["structured_content_truncated"] = True
-    if _encoded_size(minimal) <= MAX_STRUCTURED_BYTES:
-        return minimal
-    return {"structured_content_truncated": True}
+    return bounded
 
 
 def _bound_text_output(text: str) -> str:
@@ -755,18 +644,27 @@ def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) ->
             cwd=_optional_str(args, "cwd"),
             timeout_sec=_optional_timeout(args, 3600),
         )
-    if name in {"codex_run_task", "codex_start_task"}:
+    if name == "codex_run_task":
         sandbox = _optional_str(args, "sandbox") or "workspace-write"
-        run_inline = name == "codex_run_task"
-        task = client.run_task if run_inline else client.start_task
-        return task(
+        return client.run_task(
             prompt=_require_str(args, "prompt"),
             cwd=_require_str(args, "cwd"),
             model=_optional_str(args, "model"),
             reasoning_effort=_optional_str(args, "reasoning_effort"),
             sandbox=sandbox,
             thread_id=_optional_str(args, "thread_id"),
-            timeout_sec=_optional_timeout(args, 3600 if run_inline else 7200),
+            timeout_sec=_optional_timeout(args, 3600),
+        )
+    if name == "codex_start_task":
+        sandbox = _optional_str(args, "sandbox") or "workspace-write"
+        return client.start_task(
+            prompt=_require_str(args, "prompt"),
+            cwd=_require_str(args, "cwd"),
+            model=_optional_str(args, "model"),
+            reasoning_effort=_optional_str(args, "reasoning_effort"),
+            sandbox=sandbox,
+            thread_id=_optional_str(args, "thread_id"),
+            timeout_sec=_optional_timeout(args, 7200),
         )
     if name == "codex_task_status":
         return client.task_status(job_id=_require_str(args, "job_id"))
@@ -838,14 +736,9 @@ def handle_message(client: CodexAppServerClient, message: dict[str, Any]) -> dic
             raise ValueError("Invalid tools/call parameters.")
         try:
             data = _call_tool(client, name, cast(dict[str, Any], args))
-            # 面向模型的面板入口严禁将历史提示词、摘要、目录或错误详情暴露在 structuredContent 中；
-            # MCP App 面板会通过 app-only 工具 `codex_get_telemetry` 拉取完整遥测详情。
-            structured = (
-                _format_monitor_summary(data) if name in {"codex_open_monitor", "codex_open_status"} else data
-            )
             return {
                 "content": [{"type": "text", "text": _format_tool_output(name, data)}],
-                "structuredContent": _bound_structured_content(structured),
+                "structuredContent": _bound_structured_content(data),
             }
         except (RuntimeError, ValueError, FileNotFoundError) as exc:
             # 业务类错误按 MCP 规范以 `isError: True` 返回，便于调用方模型理解并恢复
@@ -854,14 +747,8 @@ def handle_message(client: CodexAppServerClient, message: dict[str, Any]) -> dic
     raise LookupError(f"Unknown MCP method: {method}")
 
 
-def _dispatch_request(
-    client: CodexAppServerClient,
-    message: dict[str, Any],
-    stop_event: threading.Event | None = None,
-) -> None:
+def _dispatch_request(client: CodexAppServerClient, message: dict[str, Any]) -> None:
     """执行单个请求并将成功结果或标准 JSON-RPC 错误码写回 stdout。"""
-    if stop_event is not None and stop_event.is_set():
-        return
     reply: dict[str, Any] = {"jsonrpc": "2.0", "id": message["id"]}
     try:
         reply["result"] = handle_message(client, message)
@@ -932,61 +819,60 @@ def main(argv: list[str] | None = None) -> int:
             except (ValueError, OSError):
                 pass
 
-    # 任务池与控制池分离：长任务满载时仍可立即响应状态查询、取消与面板刷新
-    task_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="mcp-task")
-    control_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="mcp-ctrl")
     try:
-        while not stop_event.is_set():
-            raw_line, oversized = _read_bounded_stdin_line()
-            if raw_line is None:
-                break
-            if oversized:
-                _write_stdout(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": None,
-                        "error": {
-                            "code": -32600,
-                            "message": f"Request line exceeds {MAX_STDIO_LINE_BYTES} byte limit.",
-                        },
-                    }
-                )
-                continue
-            line = raw_line.strip()
-            if not line:
-                continue
+        # 任务池与控制池分离：长任务满载时仍可立即响应状态查询、取消与面板刷新
+        with (
+            ThreadPoolExecutor(max_workers=4, thread_name_prefix="mcp-task") as task_pool,
+            ThreadPoolExecutor(max_workers=4, thread_name_prefix="mcp-ctrl") as control_pool,
+        ):
             try:
-                decoded: Any = json.loads(line.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError):
-                _write_stdout(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": None,
-                        "error": {"code": -32700, "message": "Invalid JSON."},
-                    }
-                )
-                continue
+                while not stop_event.is_set():
+                    raw_line, oversized = _read_bounded_stdin_line()
+                    if raw_line is None:
+                        break
+                    if oversized:
+                        _write_stdout(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": None,
+                                "error": {
+                                    "code": -32600,
+                                    "message": f"Request line exceeds {MAX_STDIO_LINE_BYTES} byte limit.",
+                                },
+                            }
+                        )
+                        continue
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        decoded: Any = json.loads(line.decode("utf-8"))
+                    except (UnicodeDecodeError, ValueError):
+                        _write_stdout(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": None,
+                                "error": {"code": -32700, "message": "Invalid JSON."},
+                            }
+                        )
+                        continue
 
-            if not isinstance(decoded, dict) or "id" not in decoded:
-                continue
-            message = cast(dict[str, Any], decoded)
+                    if not isinstance(decoded, dict) or "id" not in decoded:
+                        continue
+                    message = cast(dict[str, Any], decoded)
 
-            if message.get("method") == "tools/call":
-                tool_name = _as_str(_as_dict(message.get("params")).get("name"))
-                pool = task_pool if tool_name in _TASK_TOOLS else control_pool
-                pool.submit(_dispatch_request, client, message, stop_event)
-            else:
-                _dispatch_request(client, message, stop_event)
+                    if message.get("method") == "tools/call":
+                        tool_name = _as_str(_as_dict(message.get("params")).get("name"))
+                        pool = task_pool if tool_name in _TASK_TOOLS else control_pool
+                        pool.submit(_dispatch_request, client, message)
+                    else:
+                        _dispatch_request(client, message)
+            finally:
+                # 必须在 ThreadPoolExecutor 退出等待（shutdown(wait=True)）前先关闭 Codex 子进程，
+                # 从而立即唤醒阻塞在读写或事件队列中的工作线程，避免 stdin EOF 时服务挂起
+                client.shutdown()
     finally:
-        # 停机顺序：1) 置位停止标志并取消线程池中尚未开始的排队请求；
-        # 2) 永久关闭客户端并终止 Codex 子进程，唤醒在途阻塞工作线程；
-        # 3) 等待在途线程回收退出。
-        stop_event.set()
-        task_pool.shutdown(wait=False, cancel_futures=True)
-        control_pool.shutdown(wait=False, cancel_futures=True)
         client.shutdown()
-        task_pool.shutdown(wait=True)
-        control_pool.shutdown(wait=True)
     return 0
 
 

@@ -212,16 +212,6 @@ def _resolve_which_windows() -> str | None:
     return None
 
 
-def resolve_codex_home(codex_home: Path | None = None) -> Path:
-    """解析 Codex 配置根目录，优先级：显式参数 > 环境变量 `CODEX_HOME` > `~/.codex`。"""
-    if codex_home is not None:
-        return codex_home
-    env_home = os.environ.get("CODEX_HOME", "").strip()
-    if env_home:
-        return Path(env_home).expanduser()
-    return safe_home() / ".codex"
-
-
 def _windows_probe_candidates(
     *,
     config_path: Path | None,
@@ -229,11 +219,10 @@ def _windows_probe_candidates(
 ) -> list[str]:
     """按优先级生成 Windows 平台的 Codex 候选安装路径列表。"""
     home = safe_home()
-    codex_home = resolve_codex_home()
     candidates: list[str] = []
 
     # 1. 优先从 config.toml 缓存的 WindowsApps 路径直接命中
-    cfg_file = config_path or (codex_home / "config.toml")
+    cfg_file = config_path or (home / ".codex" / "config.toml")
     cfg_root = _extract_windowsapps_root_from_config(cfg_file)
     if cfg_root:
         cand = str(Path(cfg_root) / "app" / "resources" / "codex.exe")
@@ -251,7 +240,7 @@ def _windows_probe_candidates(
     program_files = os.environ.get("ProgramFiles") or r"C:\Program Files"
     appx_glob = str(Path(program_files) / "WindowsApps" / "OpenAI.Codex_*" / "app" / "resources" / "codex.exe")
     candidates.extend(_safe_glob(appx_glob))
-    candidates.append(str(codex_home / ".sandbox-bin" / "codex.exe"))
+    candidates.append(str(home / ".codex" / ".sandbox-bin" / "codex.exe"))
 
     appdata = Path(os.environ.get("APPDATA") or (home / "AppData" / "Roaming"))
     localappdata = Path(os.environ.get("LOCALAPPDATA") or (home / "AppData" / "Local"))
@@ -434,8 +423,8 @@ def resolve_launch_command(exe: str) -> list[str]:
 
 
 def read_codex_defaults(codex_home: Path | None = None) -> CodexDefaults:
-    """从 `CODEX_HOME`（默认 `~/.codex`）下的 `config.toml` 与 `models_cache.json` 读取默认配置与模型缓存。"""
-    base = resolve_codex_home(codex_home)
+    """从 `~/.codex/config.toml` 与 `models_cache.json` 读取默认模型、推理强度和模型缓存元数据。"""
+    base = codex_home or (safe_home() / ".codex")
     config_path = base / "config.toml"
     cache_path = base / "models_cache.json"
 

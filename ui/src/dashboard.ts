@@ -2,7 +2,7 @@ import { App } from "@modelcontextprotocol/ext-apps";
 import { onLangChange, t, toggleLang } from "./i18n.js";
 import { ICONS, stepKindIcon } from "./icons.js";
 import { renderLightMarkdown } from "./markdown.js";
-import { ParticleOrb, phaseBadgeLabel, phaseColor, phaseTitle, resolveOrbPhase, type OrbState } from "./particle-orb.js";
+import { ParticleOrb, resolveOrbPhase, type OrbState } from "./particle-orb.js";
 import {
   applyThemeFromContext,
   callToolOrThrow,
@@ -17,7 +17,6 @@ import {
   formatTokens,
   FROSTED_BASE_CSS,
   handleCancelTaskClick,
-  isTelemetrySnapshot,
   openFileInAuxPane,
   pulseReloaded,
   renderColorizedDiff,
@@ -279,7 +278,7 @@ let orbInstance: ParticleOrb | null = null;
 let activeOrbPhase: OrbState = "idle";
 
 // 初始化 MCP App SDK 实例并注入仪表盘样式表
-const app = new App({ name: "Codex Monitor", version: "1.1.1" }, {});
+const app = new App({ name: "Codex Monitor", version: "1.1.0" }, {});
 const style = document.createElement("style");
 style.textContent = DASHBOARD_CSS;
 document.head.append(style);
@@ -298,6 +297,62 @@ function setHtmlIfChanged(id: string, sig: string, html: string): void {
   if (!el) return;
   el.innerHTML = html;
   domSig.set(id, sig);
+}
+
+function phaseColor(phase: OrbState): string {
+  switch (phase) {
+    case "coding":
+      return "var(--fg-info)";
+    case "executing":
+      return "var(--fg-warn)";
+    case "completed":
+      return "var(--fg-ok)";
+    case "failed":
+      return "var(--fg-err)";
+    case "connecting":
+    case "thinking":
+      return "var(--fg-accent)";
+    default:
+      return "var(--fg-muted)";
+  }
+}
+
+function phaseBadgeLabel(phase: OrbState): string {
+  switch (phase) {
+    case "connecting":
+      return t("phaseConnecting");
+    case "thinking":
+      return t("phaseThinking");
+    case "coding":
+      return t("phaseCoding");
+    case "executing":
+      return t("phaseExecuting");
+    case "completed":
+      return t("phaseCompleted");
+    case "failed":
+      return t("phaseFailed");
+    default:
+      return t("phaseIdle");
+  }
+}
+
+function phaseTitle(phase: OrbState, elapsed: string): string {
+  switch (phase) {
+    case "connecting":
+      return t("orbWaiting", { time: elapsed });
+    case "thinking":
+      return t("orbThinking", { time: elapsed });
+    case "coding":
+      return t("orbCoding", { time: elapsed });
+    case "executing":
+      return t("orbExecuting", { time: elapsed });
+    case "completed":
+      return t("orbCompleted");
+    case "failed":
+      return t("orbFailed");
+    default:
+      return t("orbIdle");
+  }
 }
 
 function mountOrb(): void {
@@ -602,7 +657,7 @@ function renderHealthCard(compact: boolean): string {
   if (!compact && h) {
     rows.push(
       [t("healthBinary"), h.codex_exe || "—", true],
-      [t("healthPython"), `Python ${h.python_version || "—"} · v${h.server_version || "1.1.1"}`, true],
+      [t("healthPython"), `Python ${h.python_version || "—"} · v${h.server_version || "1.1.0"}`, true],
     );
     if (h.ui_bundles) {
       const bSummary = Object.entries(h.ui_bundles)
@@ -831,31 +886,10 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
   }
 }
 
-function shouldAdoptQuota(current: QuotaPayload | null, incoming: QuotaPayload | null | undefined): boolean {
-  if (!incoming) return false;
-  if (!current) return true;
-  const incomingTs = toFiniteNumber(incoming.fetched_at);
-  const currentTs = toFiniteNumber(current.fetched_at);
-  if (incomingTs !== null && currentTs !== null) {
-    return incomingTs > currentTs;
-  }
-  if (incomingTs !== null && currentTs === null) {
-    return true;
-  }
-  if (incomingTs === null && currentTs !== null) {
-    return incoming.mode === "api_key";
-  }
-  return (
-    incoming.available !== current.available ||
-    incoming.mode !== current.mode ||
-    incoming.reason !== current.reason
-  );
-}
-
 function renderOverview(): void {
   if (!snapshot) return;
-  if (shouldAdoptQuota(quotaData, snapshot.quota)) {
-    quotaData = snapshot.quota ?? null;
+  if (!quotaData && snapshot.quota) {
+    quotaData = snapshot.quota;
   }
   const { active_calls, stats, defaults } = snapshot;
 
@@ -1137,14 +1171,12 @@ function setError(message: string): void {
 async function fetchTelemetry(throwOnError = false): Promise<void> {
   try {
     const res = await callToolOrThrow(app, "codex_get_telemetry", { limit: 120 });
-    const data = extractStructuredPayload<unknown>(res);
-    if (isTelemetrySnapshot(data)) {
+    const data = extractStructuredPayload<TelemetrySnapshot>(res);
+    if (data) {
       snapshot = data;
       setError("");
       renderOverview();
       renderTimeline();
-    } else if (data && typeof data === "object" && (data as { structured_content_truncated?: boolean }).structured_content_truncated) {
-      setError("Telemetry snapshot exceeded response budget; keeping last valid state.");
     }
   } catch (err) {
     setError(err instanceof Error ? err.message : String(err));
@@ -1167,59 +1199,17 @@ async function fetchHealth(throwOnError = false): Promise<void> {
   }
 }
 
-let quotaFetchInFlight = false;
-let lastQuotaPollMono = 0;
-let quotaReqSeq = 0;
-let latestAppliedQuotaSeq = 0;
-
 // 同步 5h 与每周官方额度窗口
 async function fetchQuota(force = false, throwOnError = false): Promise<void> {
-  if (!force && quotaFetchInFlight) return;
-  const reqSeq = ++quotaReqSeq;
-  quotaFetchInFlight = true;
-  lastQuotaPollMono = performance.now();
   try {
     const res = await callToolOrThrow(app, "codex_app_quota", { force });
     const data = extractStructuredPayload<QuotaPayload>(res);
-    if (!data || reqSeq < latestAppliedQuotaSeq) return;
-    // 刷新失败（返回 unavailable）时：若已有有效配额则保留旧值不覆盖；主动刷新无论有无旧值均报错提示
-    if (data.mode === "unavailable") {
-      if (!quotaData?.available) {
-        latestAppliedQuotaSeq = reqSeq;
-        quotaData = data;
-        setHtmlIfChanged("overview-quota", JSON.stringify(quotaData), renderQuotaCard());
-      }
-      if (throwOnError) throw new Error(data.reason || "Quota refresh failed");
-      return;
-    }
-    const incomingTs = toFiniteNumber(data.fetched_at);
-    const currentTs = toFiniteNumber(quotaData?.fetched_at);
-    const sameOrNewerForce =
-      force && (incomingTs === null || currentTs === null || incomingTs >= currentTs);
-    if (shouldAdoptQuota(quotaData, data) || sameOrNewerForce) {
-      latestAppliedQuotaSeq = reqSeq;
+    if (data) {
       quotaData = data;
       setHtmlIfChanged("overview-quota", JSON.stringify(quotaData), renderQuotaCard());
     }
   } catch (err) {
     if (throwOnError) throw err;
-  } finally {
-    if (reqSeq === quotaReqSeq) quotaFetchInFlight = false;
-  }
-}
-
-function maybeRefreshStaleQuota(): void {
-  if (quotaFetchInFlight) return;
-  const nowMono = performance.now();
-  if (nowMono - lastQuotaPollMono < 60_000) return;
-  const fetchedAt = toFiniteNumber(quotaData?.fetched_at);
-  const ageSec = fetchedAt !== null ? Date.now() / 1000 - fetchedAt : Infinity;
-  if (
-    !quotaData ||
-    quotaData.mode === "unavailable" ||
-    (quotaData.mode === "chatgpt_official" && ageSec >= 60)
-  ) {
-    void fetchQuota(false);
   }
 }
 
@@ -1439,11 +1429,7 @@ root.addEventListener("click", async (event) => {
   }
   if (button.id === "clear") {
     await handleInlineConfirmAction(button, "clear", t("clearConfirmBtn"), async () => {
-      const res = await callToolOrThrow(app, "codex_clear_telemetry", {});
-      const data = extractStructuredPayload<{ cleared?: boolean; error?: string }>(res);
-      if (data && data.cleared === false) {
-        throw new Error(data.error || "Failed to clear telemetry history.");
-      }
+      await callToolOrThrow(app, "codex_clear_telemetry", {});
       showToast(t("clearedToast"));
       await fetchTelemetry(false);
     });
@@ -1524,29 +1510,21 @@ window.setInterval(() => {
   });
 }, 250);
 
-// 3 秒自动轮询刷新，仅在开启自动刷新且页面可见时触发；配额缓存过期时按 60 秒周期同步
+// 3 秒自动轮询刷新，仅在开启自动刷新且页面可见时触发
 window.setInterval(() => {
-  if (autoRefresh && !document.hidden) {
-    void fetchTelemetry();
-    maybeRefreshStaleQuota();
-  }
+  if (autoRefresh && !document.hidden) void fetchTelemetry();
 }, 3000);
 
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && autoRefresh) {
-    void fetchTelemetry();
-    maybeRefreshStaleQuota();
-  }
+  if (!document.hidden && autoRefresh) void fetchTelemetry();
 });
 
 app.ontoolresult = (result) => {
-  const data = extractStructuredPayload<unknown>(result);
-  if (isTelemetrySnapshot(data)) {
+  const data = extractStructuredPayload<TelemetrySnapshot>(result);
+  if (data) {
     snapshot = data;
     renderOverview();
     renderTimeline();
-  } else {
-    void fetchTelemetry();
   }
 };
 

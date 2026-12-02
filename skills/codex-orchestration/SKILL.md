@@ -7,7 +7,7 @@ description: >-
   sequential execution, and model visibility.
 ---
 
-# codex-orchestration: Antigravity 编排本地 Codex 执行规范 (v1.1.1)
+# codex-orchestration: Antigravity 编排本地 Codex 执行规范 (v1.1.0)
 
 本规范用于指导 Antigravity 的 Planner 与 Executor 安全、可控地把研发子任务委派给本机官方 OpenAI Codex（支持 Windows、macOS、Linux），并保证**工作区边界安全**、**只读/写入线程隔离**、**同工作区串行写入**与**模型透明可见**。
 
@@ -57,7 +57,7 @@ Codex 可直接读取 `cwd` 下的代码文件，`prompt` 应简洁结构化：
 ## 5. 串行工作区安全与多轮返工闭环
 
 1. **串行写入原则**：在 `codex_run_task` 或 `codex_start_task` 对目标 `cwd` 执行 `workspace-write` 期间，Antigravity Executor **不得同时修改同一工作区文件**。
-2. **异步状态监控**：使用 `codex_start_task` 获取 `job_id` 后，通过 `codex_task_status` 轮询直到 `completed`、`failed` 或 `cancelled`（调用 `codex_cancel_task` 后会先进入 `cancelling` 过渡态直至远端 turn 真正结束）；如需实时可视化，可调用 `codex_open_status`（右侧极简面板）或 `codex_open_monitor`（全局面板）。
+2. **异步状态监控**：使用 `codex_start_task` 获取 `job_id` 后，通过 `codex_task_status` 轮询直到 `completed`、`failed` 或 `cancelled`；如需实时可视化，可调用 `codex_open_status`（右侧极简面板）或 `codex_open_monitor`（全局面板）。
 3. **结果审计与本地验收**：
    - 检查返回的 `changed_files` 与 `diff_stat`，确认未越界修改。
    - 在本地运行计划指定的测试或构建命令验证结果。

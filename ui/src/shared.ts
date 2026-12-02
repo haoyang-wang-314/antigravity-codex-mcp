@@ -38,6 +38,30 @@ export interface TelemetryDay {
   failed: number;
 }
 
+export interface CodexCallPayload {
+  tool?: string;
+  status?: string;
+  job_id?: string;
+  thread_id?: string;
+  turn_id?: string;
+  model?: string;
+  reasoning_effort?: string;
+  sandbox?: string;
+  cwd?: string;
+  duration_ms?: number;
+  elapsed_ms?: number;
+  token_usage?: TokenUsage | null;
+  text?: string;
+  summary_preview?: string;
+  prompt_preview?: string;
+  progress_note?: string;
+  steps?: CallStep[];
+  changed_files?: ChangedFile[];
+  diff_stat?: string;
+  error?: string;
+  result?: CodexCallPayload | null;
+}
+
 export interface TelemetryModelBucket {
   model: string;
   calls: number;
@@ -238,6 +262,10 @@ export function applyThemeFromContext(ctx: McpUiHostContext | undefined): void {
   });
 }
 
+export function bindThemeLifecycle(app: App): void {
+  app.onhostcontextchanged = (ctx) => applyThemeFromContext(ctx);
+}
+
 // 从 MCP ToolResult 中提取文本错误信息
 export function extractToolError(toolResult: unknown): string {
   if (!toolResult || typeof toolResult !== "object") return "Tool call failed";
@@ -265,17 +293,6 @@ export async function callToolOrThrow(
     throw new Error(extractToolError(res));
   }
   return res;
-}
-
-// 校验提取的载荷是否为包含完整活跃调用与历史列表的遥测快照（排除公开面板工具的精简摘要）
-export function isTelemetrySnapshot(value: unknown): value is TelemetrySnapshot {
-  if (!value || typeof value !== "object") return false;
-  const candidate = value as Record<string, unknown>;
-  return (
-    Array.isArray(candidate.active_calls) &&
-    Array.isArray(candidate.history) &&
-    Boolean(candidate.stats && typeof candidate.stats === "object")
-  );
 }
 
 // 优先提取 structuredContent；若宿主仅返回文本 JSON 则回退解析首个 JSON 对象
@@ -363,6 +380,10 @@ export function renderColorizedDiff(diffStat: string): string {
 }
 
 type VialUsage = Pick<TokenUsage, "input_tokens" | "cached_input_tokens" | "output_tokens">;
+
+export function cacheHitRate(usage: VialUsage): number {
+  return usage.input_tokens > 0 ? (100 * usage.cached_input_tokens) / usage.input_tokens : 0;
+}
 
 export function renderTokenVial(usage: VialUsage): string {
   const cached = Math.max(0, toFiniteNumber(usage.cached_input_tokens) ?? 0);

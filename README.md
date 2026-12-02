@@ -1,4 +1,4 @@
-# Antigravity Codex MCP (`codex-mcp` v1.1.1)
+# Antigravity Codex MCP (`codex-mcp` v1.1.0)
 
 面向 **Google Antigravity** 的零运行时依赖本地 OpenAI Codex MCP 插件与 **Frosted Graphite** 实时监控面板（支持 Windows / macOS / Linux）。
 
@@ -58,8 +58,7 @@ codex-mcp (uv / Python >=3.11, 零外部依赖)
         "codex_mcp"
       ],
       "env": {
-        "PYTHONPATH": "/path/to/antigravity-codex-mcp/src",
-        "PYTHONSAFEPATH": "1"
+        "PYTHONPATH": "/path/to/antigravity-codex-mcp/src"
       }
     }
   }
@@ -120,7 +119,6 @@ codex-mcp --doctor
 | 变量名 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `CODEX_BIN` | 自动探测 | 显式指定官方 `codex` / `codex.exe` 可执行文件路径 |
-| `CODEX_HOME` | `~/.codex` | 自定义本地 Codex 配置目录（读取 `config.toml` 默认模型与推理等级） |
 | `CODEX_ALLOWED_ROOTS` | 未限制 | 允许作为任务 `cwd` 的根目录白名单（多路径以系统路径分隔符 `os.pathsep` 分隔） |
 | `CODEX_MCP_DATA_DIR` | `~/.gemini/config` | 自定义本地数据目录（存放遥测与配额缓存；CLI 参数 `--data-dir` 优先级更高） |
 | `CODEX_TELEMETRY_FILE` | `<data_dir>/codex-mcp-telemetry.jsonl` | 显式指定本地遥测 JSONL 文件路径 |
@@ -155,14 +153,13 @@ codex-mcp --doctor
 
 ## 安全加固摘要
 
-- **默认不自动放行写操作**：插件 `mcp_config.json` 严格遵循 Antigravity Schema，启用 `PYTHONSAFEPATH=1` 隔离导入路径，不对 `codex_run_task`、`codex_start_task`、`codex_clear_telemetry` 预设自动批准；写任务工具均标记 `destructiveHint: true`。
-- **只读 / 写入线程严格隔离与策略强校验**：`thread/start`、`thread/resume` 与 `turn/start` 统一校验实际生效的 `sandbox`、规范化 `cwd` 与 `approvalPolicy`（不匹配即拒绝并退订），`codex_ask` 无法复用 `workspace-write` 线程；重叠父子路径写任务采用串行锁保护。
-- **工作区边界与子进程环境裁剪**：支持 `CODEX_ALLOWED_ROOTS` 白名单校验与目录标识 `(st_dev, st_ino)` 复验；拉起 `codex app-server` 时默认剥离 `OPENAI_API_KEY`、`CODEX_API_KEY`、常见宿主机凭据环境变量（`AWS_*`、`GITHUB_TOKEN`、`GH_TOKEN`、`*_SECRET`、`*_TOKEN` 等）以及 MCP 自身包装变量（`UV_RUN_RECURSION_DEPTH`、`VIRTUAL_ENV`、`PYTHONSAFEPATH` 与插件自身 `PYTHONPATH`），同时完整保留 `UV_CACHE_DIR`/`TEMP`/`TMP`。
-- **Git 审计隔离与本地存储/UI 加固**：只读任务跳过宿主机 Git 调用，写任务 Git 审计禁用 `fsmonitor`/`diff.external`/`hooksPath` 并中和自定义 `filter.*`；遥测日志对常见凭据片段脱敏，采用跨平台文件锁与原子写入（POSIX `0600`）；面板工具 `structuredContent` 同步脱敏并限流；UI 单文件产物内置严格 CSP，并拦截 UNC 路径与相对路径越界跳转。
+- **默认不自动放行写操作**：插件 `mcp_config.json` 严格遵循 Antigravity Schema，不对 `codex_run_task`、`codex_start_task`、`codex_clear_telemetry` 预设自动批准；写任务工具均标记 `destructiveHint: true`。
+- **只读 / 写入线程严格隔离**：`thread/resume` 校验 `sandbox` 与规范化 `cwd` 一致性，`codex_ask` 无法复用 `workspace-write` 线程。
+- **工作区边界与子进程环境裁剪**：支持 `CODEX_ALLOWED_ROOTS` 限制工作目录范围；拉起 `codex app-server` 时默认剥离 `OPENAI_API_KEY`、`CODEX_API_KEY`、常见宿主机凭据环境变量（`AWS_*`、`GITHUB_TOKEN`、`GH_TOKEN`、`*_SECRET`、`*_TOKEN` 等）以及 MCP 自身包装变量（`UV_RUN_RECURSION_DEPTH`、`VIRTUAL_ENV` 与插件自身 `PYTHONPATH`），同时完整保留 `UV_CACHE_DIR`/`TEMP`/`TMP`。
+- **本地存储与 UI 加固**：遥测日志对常见凭据片段脱敏，采用跨平台文件锁与原子写入（POSIX `0600`）；UI 单文件产物内置严格 CSP，并拦截 UNC 路径与相对路径越界跳转。
 
 ## 更新日志
 
-- **v1.1.1（2026-12-03）**：完成全面代码安全审计加固与结构精简——新增 `PYTHONSAFEPATH=1` 导入隔离、统一 `sandbox`/`cwd`/`approvalPolicy` 策略强校验与目录标识复验、只读跳过 Git 与 `filter.*` 中和、重叠路径写锁、不可逆异步取消状态机、面板 `structuredContent` 脱敏限流、Windows Job Object / POSIX 非阻塞文件锁及前端/后端冗余清理。
 - **v1.1.0（2026-12-02）**：修复 **Codex Status** 与 **Codex Monitor** 面板在窄视口及超长文本/模型名下，文字与 `.dot-progress` 进度条整体冲出卡片右边界的问题，补齐省略截断与 `title` 悬浮提示并重新打包内置 UI。
 - **v1.0.0（2026-12-02）**：首个跨平台 Antigravity 原生插件基线版本，包含零依赖官方 `codex app-server --stdio` 桥接、双 Frosted Graphite MCP App 监控面板、线程与工作区安全隔离、`.agents-runtime/` 缓存审计忽略以及 Pyright 严格类型标注。
 
@@ -189,4 +186,4 @@ cd ui && npm install && npm run build
 
 - **上游原作者**：[@poliucode](https://github.com/poliucode)
 - **Fork 维护者 / 贡献者**：[@haoyang-wang-314](https://github.com/haoyang-wang-314)
-- **AI 协作贡献者**：**Google Antigravity**（辅助跨平台插件现代化改造、安全加固、UI 卡片溢出修复、端到端测试验收与文档维护）、**OpenAI Codex**（独立只读安全审计、修复复核与代码精简重构）
+- **AI 协作贡献者**：**Google Antigravity**（辅助跨平台插件现代化改造、安全加固、UI 卡片溢出修复、端到端测试验收与文档维护）
