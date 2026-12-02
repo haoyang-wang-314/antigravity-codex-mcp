@@ -6,15 +6,16 @@ import json
 import math
 import os
 import re
+import sys
 import threading
 import time
 import uuid
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Final, TypedDict, cast
+from typing import Any, Final, NotRequired, TypedDict, cast
 
-from codex_mcp._platform import atomic_write_text, file_lock, resolve_default_data_dir, safe_is_file
+from codex_mcp._platform import atomic_write_text, file_lock, resolve_default_data_dir
 
 # 常见密钥、令牌、私钥与 URL 凭据的正则脱敏规则集合
 _SECRET_ASSIGNMENT_RE: Final[re.Pattern[str]] = re.compile(
@@ -111,6 +112,19 @@ class TelemetryClearResult(TypedDict):
     """清空遥测历史记录的结果。"""
 
     cleared: bool
+    error: NotRequired[str]
+
+
+def _read_jsonl_lines(path: Path) -> list[str]:
+    """以 `newline=""` 严格按物理换行符 LF 切分 JSONL 记录，保留 U+2028/U+2029 与裸 CR。"""
+    with path.open("r", encoding="utf-8", errors="ignore", newline="") as fh:
+        text = fh.read()
+    if not text:
+        return []
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return [line[:-1] if line.endswith("\r") else line for line in lines]
 
 
 def _coerce_int(value: Any, default: int = 0) -> int:
@@ -320,13 +334,16 @@ class TelemetryStore:
                         os.chmod(self.path, 0o600)
                     except OSError:
                         pass
-                lines = self.path.read_text(encoding="utf-8", errors="ignore").splitlines()
+                lines = _read_jsonl_lines(self.path)
                 if len(lines) > self.TRIM_THRESHOLD:
                     trimmed = lines[-self.MAX_RECORDS :]
                     atomic_write_text(self.path, "\n".join(trimmed) + "\n", private=True)
             self._invalidate_cache_locked()
-        except OSError:
-            pass
+        except OSError as exc:
+            try:
+                sys.stderr.write(f"[codex-mcp] telemetry persistence failed: {exc}\n")
+            except OSError:
+                pass
 
     def _read_records_locked(self) -> list[dict[str, Any]]:
         """读取并解析历史 JSONL 文件；若文件未变化则直接返回内存缓存副本。"""
@@ -342,7 +359,7 @@ class TelemetryStore:
 
         records: list[dict[str, Any]] = []
         try:
-            for line in self.path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            for line in _read_jsonl_lines(self.path):
                 stripped = line.strip()
                 if not stripped:
                     continue
@@ -503,13 +520,19 @@ class TelemetryStore:
         }
 
     def clear(self) -> TelemetryClearResult:
-        """在文件锁保护下清空本地历史遥测记录文件并失效内存缓存。"""
+        """在文件锁保护下清空本地历史遥测记录文件；使用 `stat()` 区分文件不存在与权限失败。"""
         with self._lock:
             try:
                 with file_lock(self._lock_path):
-                    if safe_is_file(self.path):
+                    try:
+                        self.path.stat()
+                    except FileNotFoundError:
+                        exists = False
+                    else:
+                        exists = True
+                    if exists:
                         atomic_write_text(self.path, "", private=True)
-            except OSError:
-                pass
+            except OSError as exc:
+                return {"cleared": False, "error": f"Failed to clear telemetry history: {exc}"}
             self._invalidate_cache_locked()
         return {"cleared": True}

@@ -11,6 +11,7 @@
  * 页面隐藏（document.hidden）时自动暂停动画帧，保持 0% 后台 CPU 占用。
  */
 
+import { t } from "./i18n.js";
 import type { CallStep } from "./shared.js";
 
 export type OrbState =
@@ -69,6 +70,62 @@ export function resolveOrbPhase(
     case "agentMessage":
     default:
       return "thinking";
+  }
+}
+
+export function phaseColor(phase: OrbState): string {
+  switch (phase) {
+    case "coding":
+      return "var(--fg-info)";
+    case "executing":
+      return "var(--fg-warn)";
+    case "completed":
+      return "var(--fg-ok)";
+    case "failed":
+      return "var(--fg-err)";
+    case "connecting":
+    case "thinking":
+      return "var(--fg-accent)";
+    default:
+      return "var(--fg-muted)";
+  }
+}
+
+export function phaseBadgeLabel(phase: OrbState): string {
+  switch (phase) {
+    case "connecting":
+      return t("phaseConnecting");
+    case "thinking":
+      return t("phaseThinking");
+    case "coding":
+      return t("phaseCoding");
+    case "executing":
+      return t("phaseExecuting");
+    case "completed":
+      return t("phaseCompleted");
+    case "failed":
+      return t("phaseFailed");
+    default:
+      return t("phaseIdle");
+  }
+}
+
+export function phaseTitle(phase: OrbState, elapsed: string): string {
+  switch (phase) {
+    case "connecting":
+      return t("orbWaiting", { time: elapsed });
+    case "thinking":
+      return t("orbThinking", { time: elapsed });
+    case "coding":
+      return t("orbCoding", { time: elapsed });
+    case "executing":
+      return t("orbExecuting", { time: elapsed });
+    case "completed":
+      return t("orbCompleted");
+    case "failed":
+      return t("orbFailed");
+    default:
+      return t("orbIdle");
   }
 }
 

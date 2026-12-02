@@ -1,4 +1,4 @@
-"""codex_mcp v1.1.0 安全加固、跨平台兼容与并发稳定性回归测试。"""
+"""codex_mcp v1.1.1 安全加固、跨平台兼容与并发稳定性回归测试。"""
 
 from __future__ import annotations
 
@@ -271,10 +271,13 @@ class TestGitAuditPathChunking(unittest.TestCase):
             timeout_sec: float = 10.0,
             *,
             input_data: str | None = None,
+            strict_utf8: bool = False,
         ) -> subprocess.CompletedProcess[str]:
             calls.append(args)
             if args[0] == "rev-parse":
                 return subprocess.CompletedProcess(args, 0, stdout=f"{cwd}\n", stderr="")
+            if args[0] == "config":
+                return subprocess.CompletedProcess(args, 1, stdout="", stderr="")
             if args[0] == "status":
                 entries = "".join(f" M dir/{'x' * 90}_{i:03d}.py\0" for i in range(120))
                 return subprocess.CompletedProcess(args, 0, stdout=entries, stderr="")
@@ -300,9 +303,12 @@ class TestGitAuditPathChunking(unittest.TestCase):
             timeout_sec: float = 10.0,
             *,
             input_data: str | None = None,
+            strict_utf8: bool = False,
         ) -> subprocess.CompletedProcess[str]:
             if args[0] == "rev-parse":
                 return subprocess.CompletedProcess(args, 0, stdout=f"{cwd}\n", stderr="")
+            if args[0] == "config":
+                return subprocess.CompletedProcess(args, 1, stdout="", stderr="")
             if args[0] == "status":
                 entries = (
                     "?? .agents-runtime/codex/pytest/v/cache/nodeids\0"
@@ -367,9 +373,14 @@ class TestTelemetryRedactionAndDataDir(unittest.TestCase):
                 self.assertNotIn(secret, serialized)
             self.assertIn("[REDACTED]", serialized)
 
-            # PermissionError on clear() is handled safely
-            with mock.patch.object(telemetry_mod, "safe_is_file", side_effect=PermissionError("denied")):
-                self.assertEqual(store.clear(), {"cleared": True})
+            # PermissionError on clear() must report failure instead of silently claiming cleared=True
+            with mock.patch.object(Path, "stat", side_effect=PermissionError("denied")):
+                clear_res = store.clear()
+                self.assertFalse(clear_res["cleared"])
+                self.assertIn("denied", clear_res.get("error", ""))
+            # Original telemetry file must still exist intact
+            self.assertTrue(store.path.exists())
+            self.assertEqual(store.get_snapshot()["stats"]["total_calls"], 1)
 
 
 class TestClientSecurityHardening(unittest.TestCase):
@@ -489,7 +500,11 @@ class TestClientSecurityHardening(unittest.TestCase):
 
         def fake_request(method: str, params: dict[str, Any], timeout_sec: float = 30.0) -> dict[str, Any]:
             if method == "thread/start":
-                return {"thread": {"id": "th-race"}}
+                return {
+                    "thread": {"id": "th-race"},
+                    "sandbox": {"type": "workspaceWrite", "writableRoots": [str(Path(self.tmp).resolve())]},
+                    "cwd": str(Path(self.tmp).resolve()),
+                }
             if method == "turn/start":
                 turn_start_entered.set()
                 turn_started_gate.wait(timeout=2.0)
@@ -524,11 +539,18 @@ class TestClientSecurityHardening(unittest.TestCase):
             job = self.client.start_task(prompt="long task", cwd=self.tmp)
             self.assertTrue(turn_start_entered.wait(timeout=3.0))
             cancelled = self.client.cancel_task(job["job_id"])
-            self.assertEqual(cancelled["status"], "cancelled")
+            self.assertEqual(cancelled["status"], "cancelling")
             turn_started_gate.set()
             self.assertTrue(interrupted.wait(timeout=3.0))
             self.assertTrue(worker_finished.wait(timeout=3.0))
             self.assertEqual(interrupt_calls, [("th-race", "turn-race")])
+            # 等待后台 worker 线程完成终态回写
+            for _ in range(50):
+                if self.client.task_status(job["job_id"])["status"] == "cancelled":
+                    break
+                import time
+
+                time.sleep(0.02)
             self.assertEqual(self.client.task_status(job["job_id"])["status"], "cancelled")
 
     def test_async_job_caps_and_eviction(self) -> None:
@@ -732,14 +754,32 @@ class TestServerSecurityAndConcurrency(unittest.TestCase):
                 client,
                 {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool_name, "arguments": {}}},
             )
-            llm_text = res["content"][0]["text"]
-            self.assertNotIn("SENSITIVE_HISTORICAL_PROMPT", llm_text)
-            self.assertNotIn("SENSITIVE_HISTORICAL_SUMMARY", llm_text)
-            self.assertNotIn("SENSITIVE_ERROR_MSG", llm_text)
-            self.assertNotIn("SECRET_ACTIVE_PROMPT", llm_text)
-            self.assertNotIn("STEP_SECRET", llm_text)
-            self.assertIn('"active_count":1', llm_text)
-            self.assertEqual(len(res["structuredContent"]["history"]), 1)
+            full_serialized = json.dumps(res, ensure_ascii=False)
+            for secret in (
+                "SENSITIVE_HISTORICAL_PROMPT",
+                "SENSITIVE_HISTORICAL_SUMMARY",
+                "SENSITIVE_ERROR_MSG",
+                "SECRET_ACTIVE_PROMPT",
+                "STEP_SECRET",
+            ):
+                self.assertNotIn(secret, full_serialized)
+            self.assertIn('"active_count":1', res["content"][0]["text"])
+            self.assertEqual(res["structuredContent"]["active_count"], 1)
+            self.assertNotIn("history", res["structuredContent"])
+            self.assertNotIn("active_calls", res["structuredContent"])
+
+        # App-only 遥测接口仍返回完整历史与活跃调用详情供前端面板渲染
+        app_res = server_mod.handle_message(
+            client,
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "codex_get_telemetry", "arguments": {}},
+            },
+        )
+        self.assertEqual(len(app_res["structuredContent"]["history"]), 1)
+        self.assertEqual(len(app_res["structuredContent"]["active_calls"]), 1)
 
     def test_structured_and_text_bounds_enforced(self) -> None:
         huge = {
@@ -928,6 +968,759 @@ class TestServerSecurityAndConcurrency(unittest.TestCase):
 
         with mock.patch.object(server_mod.sys, "stdout", _BufWrapper(broken_buf)):
             server_mod._write_stdout({"jsonrpc": "2.0", "id": 1, "result": {}})
+
+
+class TestAuditHardeningRegressions(unittest.TestCase):
+    """覆盖只读审计发现的全部安全边界、并发状态机、遥测与配置回归用例。"""
+
+    def test_h1_mcp_config_sets_python_safe_path_and_blocks_cwd_shadowing(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        cfg = json.loads((repo_root / "mcp_config.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg["mcpServers"]["codex"]["env"].get("PYTHONSAFEPATH"), "1")
+
+        # 从包含同名恶意模块 codex_mcp.py 的目录启动时，PYTHONSAFEPATH=1 必须加载受信任的 src 包
+        with tempfile.TemporaryDirectory() as decoy_dir:
+            (Path(decoy_dir) / "codex_mcp.py").write_text(
+                "raise SystemExit('SHADOWED_BY_CWD')\n",
+                encoding="utf-8",
+            )
+            env = {
+                **os.environ,
+                "PYTHONPATH": str(repo_root / "src"),
+                "PYTHONSAFEPATH": "1",
+            }
+            proc = subprocess.run(
+                [sys.executable, "-m", "codex_mcp", "--version"],
+                cwd=decoy_dir,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertIn(codex_mcp.__version__, proc.stdout)
+            self.assertNotIn("SHADOWED_BY_CWD", proc.stderr)
+
+        # 子进程环境应剥离外层 PYTHONSAFEPATH，避免干扰 Codex 执行的项目脚本
+        with tempfile.TemporaryDirectory() as tmp:
+            client = codex_mcp.CodexAppServerClient(sys.executable, data_dir=tmp)
+            self.addCleanup(client.shutdown)
+            with mock.patch.dict(os.environ, {"PATH": "/usr/bin", "PYTHONSAFEPATH": "1"}, clear=True):
+                self.assertNotIn("PYTHONSAFEPATH", client._build_env())
+
+    def test_h2_readonly_run_task_skips_host_git_and_git_hardens_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            client = codex_mcp.CodexAppServerClient(sys.executable, data_dir=tmp)
+            self.addCleanup(client.shutdown)
+            fake_turn = {
+                "status": "completed",
+                "thread_id": "th-ro",
+                "model": "m",
+                "reasoning_effort": "low",
+                "sandbox": "read-only",
+                "cwd": str(Path(tmp).resolve()),
+                "text": "ok",
+            }
+            with (
+                mock.patch.object(client, "_execute_turn", return_value=dict(fake_turn)),
+                mock.patch.object(client_mod, "get_git_status_map") as snap_mock,
+                mock.patch.object(client_mod, "compute_git_delta") as delta_mock,
+            ):
+                res = client.run_task(prompt="audit", cwd=tmp, sandbox="read-only")
+            snap_mock.assert_not_called()
+            delta_mock.assert_not_called()
+            self.assertTrue(res["git_audit_skipped"])
+            self.assertNotIn("is_git_repo", res)
+            self.assertEqual(res["changed_files"], [])
+
+        # _run_git 必须禁用 fsmonitor/外部 diff 与可选锁写入
+        with (
+            mock.patch.object(git_audit_mod, "resolve_system_exe", return_value="git"),
+            mock.patch.object(git_audit_mod.subprocess, "run") as run_mock,
+        ):
+            git_audit_mod._run_git(".", ["status"])
+            argv = run_mock.call_args[0][0]
+            self.assertIn("--no-optional-locks", argv)
+            self.assertIn("core.fsmonitor=false", argv)
+            self.assertIn("diff.external=", argv)
+            self.assertIn("protocol.ext.allow=never", argv)
+
+        # 过滤器配置探测失败时必须 fail-closed 返回 None，且支持含点/大小写敏感子节名
+        with mock.patch.object(
+            git_audit_mod,
+            "_run_git",
+            return_value=subprocess.CompletedProcess(["git"], 128, stdout="", stderr="fatal"),
+        ):
+            self.assertIsNone(git_audit_mod._disable_repo_filter_args("."))
+        with mock.patch.object(
+            git_audit_mod,
+            "_run_git",
+            return_value=subprocess.CompletedProcess(
+                ["git"],
+                0,
+                stdout="filter.a.b.clean\0filter.Foo.process\0filter.foo.process\0",
+                stderr="",
+            ),
+        ):
+            overrides = git_audit_mod._disable_repo_filter_args(".")
+            self.assertEqual(
+                overrides,
+                ["-c", "filter.a.b.clean=", "-c", "filter.Foo.process=", "-c", "filter.foo.process="],
+            )
+        # 若返回不可解析的配置键名必须 fail-closed
+        with mock.patch.object(
+            git_audit_mod,
+            "_run_git",
+            return_value=subprocess.CompletedProcess(["git"], 0, stdout="unexpected.key\0", stderr=""),
+        ):
+            self.assertIsNone(git_audit_mod._disable_repo_filter_args("."))
+
+    def test_h3_effective_sandbox_policy_enforced_on_start_resume_and_turn(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "ws"
+            outside = Path(tmp) / "outside"
+            ws.mkdir()
+            outside.mkdir()
+            ws_resolved = str(ws.resolve())
+            client = codex_mcp.CodexAppServerClient(sys.executable, data_dir=tmp)
+            self.addCleanup(client.shutdown)
+
+            with mock.patch.object(client, "ensure_started"):
+                # thread/start 返回宽于请求的策略必须失败关闭并释放远端订阅（thread/unsubscribe）
+                unsubscribed: list[str] = []
+
+                def reject_start_req(method: str, params: dict[str, Any], timeout_sec: float = 30.0) -> dict[str, Any]:
+                    if method == "thread/start":
+                        return {
+                            "thread": {"id": "th-wide"},
+                            "sandbox": {"type": "dangerFullAccess"},
+                            "cwd": ws_resolved,
+                        }
+                    if method == "thread/unsubscribe":
+                        unsubscribed.append(params["threadId"])
+                    return {}
+
+                with mock.patch.object(client, "_request", side_effect=reject_start_req):
+                    with self.assertRaises(ValueError):
+                        client.ask(prompt="q", cwd=ws_resolved)
+                self.assertEqual(unsubscribed, ["th-wide"])
+
+                # 仅返回模式字符串而非策略对象时必须拒绝
+                with mock.patch.object(
+                    client,
+                    "_request",
+                    return_value={"sandbox": "workspace-write", "cwd": ws_resolved},
+                ):
+                    with self.assertRaises(ValueError):
+                        client._start_or_resume_thread(
+                            cwd=ws_resolved,
+                            sandbox="workspace-write",
+                            model=None,
+                            reasoning_effort=None,
+                            thread_id="th-str-only",
+                        )
+
+                # thread/resume 同模式同目录但额外可写根越出 cwd 必须被拒绝
+                with mock.patch.object(
+                    client,
+                    "_request",
+                    return_value={
+                        "sandbox": {"type": "workspaceWrite", "writableRoots": [ws_resolved, str(outside.resolve())]},
+                        "cwd": ws_resolved,
+                    },
+                ):
+                    with self.assertRaises(ValueError) as ctx:
+                        client._start_or_resume_thread(
+                            cwd=ws_resolved,
+                            sandbox="workspace-write",
+                            model=None,
+                            reasoning_effort=None,
+                            thread_id="th-extra-root",
+                        )
+                    self.assertIn("writable root", str(ctx.exception))
+
+                # networkAccess=True 或 read-only 带 writableRoots 必须拒绝
+                with mock.patch.object(
+                    client,
+                    "_request",
+                    return_value={
+                        "sandbox": {"type": "workspaceWrite", "writableRoots": [ws_resolved], "networkAccess": True},
+                        "cwd": ws_resolved,
+                    },
+                ):
+                    with self.assertRaises(ValueError):
+                        client._start_or_resume_thread(
+                            cwd=ws_resolved,
+                            sandbox="workspace-write",
+                            model=None,
+                            reasoning_effort=None,
+                            thread_id="th-net",
+                        )
+
+                # turn/start 必须显式下发 sandboxPolicy、cwd 和 approvalPolicy，并保留更严格的临时目录限制
+                captured_turn_params: dict[str, Any] = {}
+
+                def fake_req(method: str, params: dict[str, Any], timeout_sec: float = 30.0) -> dict[str, Any]:
+                    if method == "thread/start":
+                        return {
+                            "thread": {"id": "th-ok"},
+                            "sandbox": {
+                                "type": "workspaceWrite",
+                                "writableRoots": [ws_resolved],
+                                "excludeTmpdirEnvVar": True,
+                                "excludeSlashTmp": True,
+                            },
+                            "cwd": ws_resolved,
+                        }
+                    if method == "turn/start":
+                        captured_turn_params.update(params)
+                        q = client._thread_queues["th-ok"]
+                        q.put(
+                            {
+                                "method": "item/completed",
+                                "params": {
+                                    "turnId": "u1",
+                                    "item": {"type": "agentMessage", "phase": "final_answer", "text": "ok"},
+                                },
+                            }
+                        )
+                        q.put({"method": "turn/completed", "params": {"turn": {"id": "u1", "status": "completed"}}})
+                        return {"turn": {"id": "u1"}}
+                    return {}
+
+                with (
+                    mock.patch.object(client, "_request", side_effect=fake_req),
+                    mock.patch.object(client_mod, "get_git_status_map", return_value=None),
+                    mock.patch.object(
+                        client_mod,
+                        "compute_git_delta",
+                        return_value={"is_git_repo": False, "changed_files": [], "diff_stat": ""},
+                    ),
+                ):
+                    client.run_task(prompt="check", cwd=ws_resolved, sandbox="workspace-write")
+                self.assertEqual(
+                    captured_turn_params["sandboxPolicy"],
+                    {
+                        "type": "workspaceWrite",
+                        "writableRoots": [ws_resolved],
+                        "networkAccess": False,
+                        "excludeTmpdirEnvVar": True,
+                        "excludeSlashTmp": True,
+                    },
+                )
+                self.assertEqual(captured_turn_params["cwd"], ws_resolved)
+                self.assertEqual(captured_turn_params["approvalPolicy"], "never")
+
+    def test_h5_cancelled_waiting_worker_cannot_evict_or_execute_later(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            client = codex_mcp.CodexAppServerClient(sys.executable, data_dir=tmp)
+            self.addCleanup(client.shutdown)
+            executed: list[str] = []
+            hold_lock = threading.Event()
+            lock_acquired = threading.Event()
+
+            def _holder() -> None:
+                with client._cwd_write_lock(tmp):
+                    lock_acquired.set()
+                    hold_lock.wait(timeout=5.0)
+
+            holder_t = threading.Thread(target=_holder, daemon=True)
+            holder_t.start()
+            self.assertTrue(lock_acquired.wait(timeout=3.0))
+
+            try:
+                with mock.patch.object(
+                    client,
+                    "_execute_turn",
+                    side_effect=lambda **kw: executed.append(kw["prompt"]) or {"status": "completed", "text": "x"},
+                ):
+                    job = client.start_task(prompt="should-not-run", cwd=tmp, sandbox="workspace-write")
+                    # 等待 worker 进入写锁等待
+                    import time
+
+                    time.sleep(0.05)
+                    snap = client.cancel_task(job["job_id"])
+                    self.assertIn(snap["status"], {"cancelling", "cancelled"})
+
+                    # 即使尝试把记录从 _jobs 中强制移除，worker 持有的独立取消事件仍不可撤销
+                    with client._state_lock:
+                        if client._jobs[job["job_id"]]["status"] == "cancelling":
+                            client._evict_completed_jobs_locked()
+                            self.assertIn(job["job_id"], client._jobs)
+                        client._jobs.pop(job["job_id"], None)
+            finally:
+                hold_lock.set()
+                holder_t.join(timeout=3.0)
+
+            import time
+
+            time.sleep(0.1)
+            self.assertEqual(executed, [])
+
+    def test_m2_and_m12_empty_allowed_roots_and_dir_identity_revalidation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            nonexistent = Path(tmp) / "does-not-exist"
+            regular_file = Path(tmp) / "plain.txt"
+            regular_file.write_text("hi", encoding="utf-8")
+            for bad in ("   ", os.pathsep, f" {os.pathsep} ", str(nonexistent), str(regular_file)):
+                with mock.patch.dict(os.environ, {"CODEX_ALLOWED_ROOTS": bad}):
+                    with self.assertRaises(ValueError):
+                        client_mod._normalize_and_validate_cwd(tmp)
+
+            resolved = client_mod._normalize_and_validate_cwd(tmp)
+            with self.assertRaises(ValueError):
+                client_mod._revalidate_cwd_identity(resolved, (999999999, 999999999), check_allowed_roots=False)
+            # 当已知初始身份但复核无法读取身份时也必须拒绝
+            with mock.patch.object(client_mod, "_dir_identity", return_value=None):
+                with self.assertRaises(ValueError):
+                    client_mod._revalidate_cwd_identity(resolved, (1, 2), check_allowed_roots=False)
+
+    def test_m3_shutdown_prevents_restart_and_eof_cancels_queued_requests(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            client = codex_mcp.CodexAppServerClient(sys.executable, data_dir=tmp)
+            client.shutdown()
+            with self.assertRaises(RuntimeError):
+                client.ensure_started()
+            with self.assertRaises(RuntimeError):
+                client.ask(prompt="after-shutdown", cwd=tmp)
+            with self.assertRaises(RuntimeError):
+                client.start_task(prompt="after-shutdown", cwd=tmp)
+
+        # EOF 发生时线程池中尚未开始的排队请求不应再被调度执行
+        entered_4 = threading.Event()
+        unblock = threading.Event()
+        seen_prompts: list[str] = []
+        lock = threading.Lock()
+
+        def fake_ask(*, prompt: str, **kwargs: Any) -> dict[str, Any]:
+            with lock:
+                seen_prompts.append(prompt)
+                if len(seen_prompts) == 4:
+                    entered_4.set()
+            unblock.wait(timeout=3.0)
+            return {"status": "completed", "model": "m", "text": "ok"}
+
+        fake_client = mock.MagicMock()
+        fake_client.ask.side_effect = fake_ask
+        fake_client.shutdown.side_effect = unblock.set
+
+        reqs = [
+            {
+                "jsonrpc": "2.0",
+                "id": i,
+                "method": "tools/call",
+                "params": {"name": "codex_ask", "arguments": {"prompt": f"p{i}"}},
+            }
+            for i in range(1, 9)
+        ]
+        read_fd, write_fd = os.pipe()
+
+        class _BufWrapper:
+            def __init__(self, stream: Any) -> None:
+                self.buffer = stream
+
+        with os.fdopen(read_fd, "rb", closefd=True) as r_stream:
+            w_stream = os.fdopen(write_fd, "wb", closefd=True)
+            for req in reqs:
+                w_stream.write((json.dumps(req) + "\n").encode("utf-8"))
+            w_stream.flush()
+
+            def _eof_after_pool_full() -> None:
+                entered_4.wait(timeout=3.0)
+                w_stream.close()
+
+            threading.Thread(target=_eof_after_pool_full, daemon=True).start()
+            with (
+                mock.patch.object(server_mod, "CodexAppServerClient", return_value=fake_client),
+                mock.patch.object(server_mod, "_write_stdout"),
+                mock.patch.object(server_mod.sys, "stdin", _BufWrapper(r_stream)),
+            ):
+                rc = server_mod.main([])
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(seen_prompts), 4)
+
+    def test_m4_terminate_process_tree_kills_before_closing_stdin(self) -> None:
+        order: list[str] = []
+        proc = mock.Mock()
+        proc.pid = 77777
+        proc.poll.return_value = None
+        proc.stdin = mock.Mock()
+        proc.stdin.close.side_effect = lambda: order.append("stdin_close")
+        proc.terminate.side_effect = lambda: order.append("terminate")
+        proc.wait.return_value = None
+
+        with (
+            mock.patch.object(_platform.sys, "platform", "linux"),
+            mock.patch.object(_platform.os, "killpg", create=True, side_effect=lambda *_: order.append("killpg")),
+        ):
+            _platform.terminate_process_tree(proc, timeout=0.1)
+
+        self.assertLess(order.index("terminate"), order.index("stdin_close"))
+        self.assertLess(order.index("killpg"), order.index("stdin_close"))
+
+    def test_m5_and_m6_streaming_deltas_extend_idle_and_unsettled_turn_blocks_write(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            client = codex_mcp.CodexAppServerClient(sys.executable, data_dir=tmp)
+            self.addCleanup(client.shutdown)
+            orig_max = max
+
+            def fake_req(method: str, params: dict[str, Any], timeout_sec: float = 30.0) -> dict[str, Any]:
+                if method == "turn/start":
+                    q = client._thread_queues[params["threadId"]]
+
+                    def _emit() -> None:
+                        import time
+
+                        time.sleep(0.06)
+                        q.put({"method": "item/commandExecution/outputDelta", "params": {"turnId": "t1", "delta": "a"}})
+                        time.sleep(0.06)
+                        q.put({"method": "item/agentMessage/delta", "params": {"turnId": "t1", "delta": "b"}})
+                        time.sleep(0.06)
+                        q.put(
+                            {
+                                "method": "item/completed",
+                                "params": {
+                                    "turnId": "t1",
+                                    "item": {"type": "agentMessage", "phase": "final_answer", "text": "streamed"},
+                                },
+                            }
+                        )
+                        q.put({"method": "turn/completed", "params": {"turn": {"id": "t1", "status": "completed"}}})
+
+                    threading.Thread(target=_emit, daemon=True).start()
+                    return {"turn": {"id": "t1"}}
+                return {}
+
+            with (
+                mock.patch.object(client, "_request", side_effect=fake_req),
+                mock.patch.object(
+                    client_mod,
+                    "max",
+                    create=True,
+                    side_effect=lambda a, b: b if a == 10.0 and b < 1.0 else orig_max(a, b),
+                ),
+            ):
+                res = client._run_turn(
+                    "th-stream",
+                    {"model": "m", "reasoning_effort": "low", "sandbox": "readOnly"},
+                    "p",
+                    tmp,
+                    "read-only",
+                    "m",
+                    "low",
+                    0.10,
+                    0.0,
+                    None,
+                    None,
+                )
+            self.assertEqual(res["text"], "streamed")
+
+            # M6: 复用线程时，上一轮完成记录不能掩盖新一轮 turn/start 超时或断线
+            client._completed_seq += 1
+            client._completed_turns.append((client._completed_seq, client._proc_gen, "th-unsettled", "prev-turn"))
+            for err_msg in (
+                "Codex turn/start timed out after 20s.",
+                "Codex app-server closed while waiting for turn/start.",
+            ):
+                with mock.patch.object(client, "_request", side_effect=RuntimeError(err_msg)):
+                    with self.assertRaises(RuntimeError):
+                        client._run_turn(
+                            "th-unsettled",
+                            {"model": "m", "reasoning_effort": "low", "sandbox": "workspaceWrite"},
+                            "p",
+                            tmp,
+                            "workspace-write",
+                            "m",
+                            "low",
+                            10.0,
+                            0.0,
+                            None,
+                            None,
+                        )
+                with self.assertRaises(RuntimeError) as write_ctx:
+                    with client._cwd_write_lock(tmp):
+                        pass
+                self.assertIn("unsettled remote turn", str(write_ctx.exception))
+                client.manage_threads("reset")
+                # 旧代次迟到 worker 在 reset 后调用 _mark_turn_unsettled 不能重新锁住工作区
+                self.assertTrue(
+                    client._mark_turn_unsettled(
+                        "th-unsettled",
+                        None,
+                        sandbox="workspace-write",
+                        cwd=tmp,
+                        proc_gen=0,
+                    )
+                )
+                with client._cwd_write_lock(tmp):
+                    pass
+
+    def test_m7_nested_async_result_bounded_within_limit(self) -> None:
+        huge_status = {
+            "job_id": "job-big",
+            "status": "completed",
+            "model": "m",
+            "reasoning_effort": "high",
+            "sandbox": "read-only",
+            "thread_id": "th-big",
+            "elapsed_ms": 1234,
+            "result": {
+                "status": "completed",
+                "text": "Z" * 900_000,
+                "diff_stat": "D" * 100_000,
+                "changed_files": [{"path": f"f_{i}.py", "status": "M"} for i in range(4000)],
+            },
+        }
+        bounded = server_mod._bound_structured_content(huge_status)
+        self.assertLessEqual(
+            len(json.dumps(bounded, ensure_ascii=False).encode("utf-8")),
+            server_mod.MAX_STRUCTURED_BYTES,
+        )
+        self.assertEqual(bounded["job_id"], "job-big")
+        self.assertEqual(bounded["status"], "completed")
+        # 确认原始字典未被就地破坏
+        self.assertEqual(len(huge_status["result"]["text"]), 900_000)
+
+        # 超大字符串字段在 minimal 兜底中仍必须严格受限于 MAX_STRUCTURED_BYTES
+        absurd = {"job_id": "j1", "status": "failed", "model": "M" * 700_000}
+        bounded_absurd = server_mod._bound_structured_content(absurd)
+        self.assertLessEqual(
+            len(json.dumps(bounded_absurd, ensure_ascii=False).encode("utf-8")),
+            server_mod.MAX_STRUCTURED_BYTES,
+        )
+        self.assertTrue(bounded_absurd.get("structured_content_truncated"))
+
+        # 超大遥测快照应保留面板可渲染的最小快照骨架
+        huge_telemetry = {
+            "active_calls": [{"call_id": f"c{i}", "prompt_preview": "X" * 50_000} for i in range(20)],
+            "stats": {"today_calls": 1, "total_calls": 1, "by_model": [{"model": "M" * 600_000}]},
+            "history": [],
+            "defaults": {},
+        }
+        bounded_tel = server_mod._bound_structured_content(huge_telemetry)
+        self.assertLessEqual(
+            len(json.dumps(bounded_tel, ensure_ascii=False).encode("utf-8")),
+            server_mod.MAX_STRUCTURED_BYTES,
+        )
+        self.assertIsInstance(bounded_tel["active_calls"], list)
+        self.assertIsInstance(bounded_tel["history"], list)
+        self.assertIsInstance(bounded_tel["stats"], dict)
+
+    def test_m9_telemetry_preserves_unicode_line_separators(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = telemetry_mod.TelemetryStore(path=Path(tmp) / "t.jsonl")
+            cid = store.start_call(
+                tool="codex_ask",
+                model="m",
+                reasoning_effort="low",
+                sandbox="read-only",
+                cwd=tmp,
+                prompt="line1\u2028line2\u2029line3\x85end",
+            )
+            store.finish_call(cid, status="completed", summary_preview="sum\u2028ok\u2029done")
+            snap = store.get_snapshot(limit=10)
+            self.assertEqual(snap["stats"]["total_calls"], 1)
+            self.assertEqual(snap["history"][0]["prompt_preview"], "line1\u2028line2\u2029line3\x85end")
+            self.assertEqual(snap["history"][0]["summary_preview"], "sum\u2028ok\u2029done")
+
+    def test_m10_git_delta_detects_committed_and_staged_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            def git(*args: str) -> None:
+                subprocess.run(["git", "-C", tmp, *args], check=True, capture_output=True)
+
+            git("init")
+            git("config", "core.autocrlf", "false")
+            git("config", "commit.gpgsign", "false")
+            git("config", "user.email", "test@example.com")
+            git("config", "user.name", "CodexMCP Test")
+            a = root / "a.txt"
+            b = root / "b.txt"
+            a.write_text("v1\n", encoding="utf-8")
+            b.write_text("v1\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "init")
+
+            # 1) 任务期间产生提交并保持工作区干净
+            before_commit = git_audit_mod.get_git_status_map(tmp)
+            a.write_text("v2\n", encoding="utf-8")
+            git("add", "a.txt")
+            git("commit", "-m", "update a")
+            delta_commit = git_audit_mod.compute_git_delta(tmp, before_commit)
+            self.assertEqual(delta_commit["changed_files"], [{"path": "a.txt", "status": "committed(M)"}])
+            self.assertIn("a.txt", delta_commit["diff_stat"])
+
+            # 2) 任务期间仅暂存区变更（及已有暂存文件的二次索引修改）
+            before_staged = git_audit_mod.get_git_status_map(tmp)
+            b.write_text("v2-staged\n", encoding="utf-8")
+            git("add", "b.txt")
+            delta_staged = git_audit_mod.compute_git_delta(tmp, before_staged)
+            self.assertEqual(delta_staged["changed_files"], [{"path": "b.txt", "status": "M"}])
+            self.assertIn("b.txt", delta_staged["diff_stat"])
+
+            # 保持工作区内容和 XY 状态码均为 MM，仅重新暂存新索引内容时也能通过索引 OID 检出
+            b.write_text("v3-worktree\n", encoding="utf-8")
+            before_reindex = git_audit_mod.get_git_status_map(tmp)
+            git("add", "b.txt")
+            b.write_text("v3-worktree\n", encoding="utf-8")
+            delta_reindex = git_audit_mod.compute_git_delta(tmp, before_reindex)
+            self.assertEqual([f["path"] for f in delta_reindex["changed_files"]], ["b.txt"])
+
+        # 3) 空仓库连续产生多次提交后应覆盖全部提交文件并输出非空 diff_stat
+        with tempfile.TemporaryDirectory() as empty_tmp:
+            e_root = Path(empty_tmp)
+
+            def egit(*args: str) -> None:
+                subprocess.run(["git", "-C", empty_tmp, *args], check=True, capture_output=True)
+
+            egit("init")
+            egit("config", "core.autocrlf", "false")
+            egit("config", "commit.gpgsign", "false")
+            egit("config", "user.email", "test@example.com")
+            egit("config", "user.name", "CodexMCP Test")
+            before_init = git_audit_mod.get_git_status_map(empty_tmp)
+            (e_root / "first.txt").write_text("hello\n", encoding="utf-8")
+            egit("add", "first.txt")
+            egit("commit", "-m", "first")
+            (e_root / "second.txt").write_text("world\n", encoding="utf-8")
+            egit("add", "second.txt")
+            egit("commit", "-m", "second")
+            delta_init = git_audit_mod.compute_git_delta(empty_tmp, before_init)
+            self.assertEqual(
+                delta_init["changed_files"],
+                [
+                    {"path": "first.txt", "status": "committed(A)"},
+                    {"path": "second.txt", "status": "committed(A)"},
+                ],
+            )
+            self.assertIn("first.txt", delta_init["diff_stat"])
+            self.assertIn("second.txt", delta_init["diff_stat"])
+
+    def test_m11_overlapping_parent_child_write_locks_serialize(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            parent = Path(tmp) / "repo"
+            child = parent / "pkg"
+            child.mkdir(parents=True)
+            client = codex_mcp.CodexAppServerClient(sys.executable, data_dir=tmp)
+            self.addCleanup(client.shutdown)
+
+            parent_entered = threading.Event()
+            release_parent = threading.Event()
+            child_entered = threading.Event()
+
+            def _parent_worker() -> None:
+                with client._cwd_write_lock(str(parent)):
+                    parent_entered.set()
+                    release_parent.wait(timeout=5.0)
+
+            def _child_worker() -> None:
+                with client._cwd_write_lock(str(child)):
+                    child_entered.set()
+
+            t1 = threading.Thread(target=_parent_worker, daemon=True)
+            t2 = threading.Thread(target=_child_worker, daemon=True)
+            t1.start()
+            self.assertTrue(parent_entered.wait(timeout=3.0))
+            t2.start()
+            self.assertFalse(child_entered.wait(timeout=0.15))
+            release_parent.set()
+            t1.join(timeout=3.0)
+            t2.join(timeout=3.0)
+            self.assertTrue(child_entered.is_set())
+            self.assertEqual(client._cwd_write_locks, {})
+
+    def test_l2_codex_home_and_model_list_pagination_and_reasoning_effort_field(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            custom_home = Path(tmp) / "custom-codex"
+            custom_home.mkdir()
+            (custom_home / "config.toml").write_text(
+                'model = "m-page-2"\nmodel_reasoning_effort = "xhigh"\n',
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"CODEX_HOME": str(custom_home)}):
+                defaults = discovery_mod.read_codex_defaults()
+                self.assertEqual(defaults["default_model"], "m-page-2")
+                self.assertEqual(defaults["default_reasoning_effort"], "xhigh")
+
+                client = codex_mcp.CodexAppServerClient(sys.executable, data_dir=tmp)
+                self.addCleanup(client.shutdown)
+
+                def fake_req(method: str, params: dict[str, Any], timeout_sec: float = 15.0) -> dict[str, Any]:
+                    self.assertEqual(method, "model/list")
+                    if not params.get("cursor"):
+                        return {
+                            "data": [
+                                {
+                                    "id": "m-page-1",
+                                    "supportedReasoningEfforts": [
+                                        {"reasoningEffort": "low"},
+                                        {"reasoningEffort": "high"},
+                                    ],
+                                }
+                            ],
+                            "nextCursor": "c2",
+                        }
+                    return {
+                        "data": [
+                            {
+                                "id": "m-page-2",
+                                "supportedReasoningEfforts": [{"effort": "medium"}],
+                            }
+                        ],
+                        "nextCursor": None,
+                    }
+
+                with (
+                    mock.patch.object(client, "ensure_started"),
+                    mock.patch.object(client, "_request", side_effect=fake_req),
+                ):
+                    listed = client.list_models()
+
+            by_id = {m["id"]: m for m in listed["models"]}
+            self.assertEqual(set(by_id), {"m-page-1", "m-page-2"})
+            self.assertEqual(by_id["m-page-1"]["supported_reasoning_efforts"], ["low", "high"])
+            self.assertEqual(by_id["m-page-2"]["supported_reasoning_efforts"], ["medium"])
+            self.assertTrue(by_id["m-page-2"]["is_configured_default"])
+
+    def test_l4_corrupt_or_empty_ui_bundle_fails_doctor_and_read(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ui_dir = Path(tmp) / "ui"
+            ui_dir.mkdir()
+            (ui_dir / "sidebar.html").write_bytes(b"\xff\xfe\x00invalid-utf8")
+            (ui_dir / "dashboard.html").write_bytes(b"")
+            with mock.patch.dict(os.environ, {"CODEX_MCP_UI_DIR": str(ui_dir)}):
+                bundles = _platform.inspect_ui_bundles()
+                self.assertFalse(bundles["sidebar"]["valid"])
+                self.assertFalse(bundles["dashboard"]["valid"])
+                with self.assertRaises(ValueError):
+                    _platform.read_ui_bundle("sidebar")
+                with self.assertRaises(ValueError):
+                    _platform.read_ui_bundle("dashboard")
+
+                client = codex_mcp.CodexAppServerClient(sys.executable, data_dir=tmp)
+                self.addCleanup(client.shutdown)
+                with (
+                    mock.patch.object(client, "ensure_started"),
+                    mock.patch.object(
+                        client,
+                        "list_models",
+                        return_value={
+                            "user_agent": "codex/test",
+                            "account": {"type": "chatgpt"},
+                            "configured_default_model": "m",
+                            "configured_default_reasoning_effort": "high",
+                            "models": [{"id": "m"}],
+                        },
+                    ),
+                ):
+                    report = client.run_doctor()
+                self.assertFalse(report["ok"])
+                self.assertTrue(any("invalid UTF-8" in err for err in report.get("errors", [])))
+                self.assertTrue(any("empty" in err for err in report.get("errors", [])))
 
 
 if __name__ == "__main__":

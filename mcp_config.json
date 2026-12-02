@@ -15,7 +15,8 @@
         "${PLUGIN_DATA}"
       ],
       "env": {
-        "PYTHONPATH": "${PLUGIN_ROOT}/src"
+        "PYTHONPATH": "${PLUGIN_ROOT}/src",
+        "PYTHONSAFEPATH": "1"
       }
     }
   }

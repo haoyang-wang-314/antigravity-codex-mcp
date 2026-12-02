@@ -161,27 +161,32 @@ class TestCodexDiscoveryAndConfig(unittest.TestCase):
 
             touched.write_bytes(b"dirty\n")
             untouched.write_bytes(b"user edits\n")
-            untracked = root / "untracked.txt"
-            untracked.write_bytes(b"first\n")
+            sibling_untracked = root / "untracked.txt"
+            sibling_untracked.write_bytes(b"first\n")
+            sub_untracked = subdir / "sub-untracked.txt"
+            sub_untracked.write_bytes(b"first\n")
             before = codex_mcp.get_git_status_map(str(subdir))
             self.assertEqual(codex_mcp.compute_git_delta(str(subdir), before)["diff_stat"], "")
 
             old_stat = touched.stat()
             touched.write_bytes(b"codex\n")
             os.utime(touched, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
-            untracked.write_bytes(b"second\n")
+            sibling_untracked.write_bytes(b"second\n")
             (root / "new.txt").write_bytes(b"new\n")
+            sub_untracked.write_bytes(b"second\n")
+            (subdir / "new-in-sub.txt").write_bytes(b"new\n")
             delta = codex_mcp.compute_git_delta(str(subdir), before)
             self.assertEqual(
                 delta["changed_files"],
                 [
-                    {"path": "new.txt", "status": "??"},
-                    {"path": "untracked.txt", "status": "??"},
-                    {"path": "workspace/dirty file.txt", "status": "M"},
+                    {"path": "dirty file.txt", "status": "M"},
+                    {"path": "new-in-sub.txt", "status": "??"},
+                    {"path": "sub-untracked.txt", "status": "??"},
                 ],
             )
-            self.assertIn("workspace/dirty file.txt", delta["diff_stat"])
+            self.assertIn("dirty file.txt", delta["diff_stat"])
             self.assertNotIn("previously-dirty.txt", delta["diff_stat"])
+            self.assertNotIn("new.txt", delta["diff_stat"])
 
 
 class TestTelemetryStore(unittest.TestCase):
@@ -279,7 +284,7 @@ class TestAppServerClient(unittest.TestCase):
 
         def request(method: str, params: dict[str, Any], *, timeout_sec: float) -> dict[str, Any]:
             if method == "thread/start":
-                return {"thread": {"id": "th-1"}}
+                return {"thread": {"id": "th-1"}, "sandbox": {"type": "readOnly"}, "cwd": str(Path(self.tmp).resolve())}
             self.assertEqual(method, "turn/start")
             events = self.client._thread_queues["th-1"]
             for kind in ("commandExecution", "fileChange", "reasoning", "mcpToolCall", "plan", "agentMessage"):

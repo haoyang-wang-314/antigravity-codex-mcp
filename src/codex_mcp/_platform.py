@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import signal
-import stat
 import subprocess
 import sys
 import tempfile
@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from importlib import resources
 from importlib.resources.abc import Traversable
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any, NotRequired, TypedDict
 
 
 class UIBundleInfo(TypedDict):
@@ -23,6 +23,8 @@ class UIBundleInfo(TypedDict):
     path: str
     exists: bool
     size_bytes: int
+    valid: bool
+    error: NotRequired[str]
 
 
 def popen_kwargs() -> dict[str, Any]:
@@ -134,76 +136,208 @@ def resolve_system_exe(name: str) -> str | None:
     return None
 
 
-def terminate_process_tree(proc: subprocess.Popen[Any], timeout: float = 5.0) -> None:
-    """优雅关闭子进程标准输入并强制清理整个进程树，防止 Windows/POSIX 孙进程残留或阻塞管道。"""
-    if proc.stdin is not None:
+def assign_process_to_kill_job(proc: subprocess.Popen[Any]) -> int | None:
+    """在 Windows 下将子进程绑定到 `KILL_ON_JOB_CLOSE` Job Object，确保整棵后代进程树可被可靠回收。"""
+    if sys.platform != "win32" or not proc.pid:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        class _IoCounters(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class _BasicLimitInfo(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _ExtendedLimitInfo(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _BasicLimitInfo),
+                ("IoInfo", _IoCounters),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+
+        info = _ExtendedLimitInfo()
+        # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (0x2000) | JOB_OBJECT_LIMIT_BREAKAWAY_OK (0x0800) 保留默认即可
+        info.BasicLimitInformation.LimitFlags = 0x00002000
+        # JobObjectExtendedLimitInformation = 9
+        if not kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            kernel32.CloseHandle(job)
+            return None
+
+        # PROCESS_SET_QUOTA (0x0100) | PROCESS_TERMINATE (0x0001)
+        proc_handle = kernel32.OpenProcess(0x0101, False, proc.pid)
+        if not proc_handle:
+            kernel32.CloseHandle(job)
+            return None
         try:
-            proc.stdin.close()
-        except OSError:
+            if not kernel32.AssignProcessToJobObject(job, proc_handle):
+                kernel32.CloseHandle(job)
+                return None
+        finally:
+            kernel32.CloseHandle(proc_handle)
+
+        return int(job)
+    except Exception:
+        return None
+
+
+def _close_stdin_bounded(proc: subprocess.Popen[Any], timeout: float = 0.2) -> None:
+    """始终以有界等待方式关闭子进程 stdin，避免未纳管后代持有管道读端时阻塞调用方生命周期锁。"""
+    stdin = proc.stdin
+    if stdin is None or getattr(stdin, "closed", False) is True:
+        return
+
+    import threading
+
+    def _closer() -> None:
+        try:
+            stdin.close()
+        except (OSError, ValueError):
             pass
 
-    if sys.platform == "win32":
-        # Windows 下若父进程先退出，taskkill /T 将无法追踪已孤立的孙进程；
-        # 因此在进程仍存活时优先执行进程树级强杀，一次性清理整棵子进程树
-        if proc.poll() is None and proc.pid:
-            taskkill = resolve_system_exe("taskkill")
-            if taskkill:
+    t = threading.Thread(target=_closer, daemon=True)
+    t.start()
+    t.join(timeout=timeout)
+
+
+def close_process_job(job_handle: int | None) -> None:
+    """终止并关闭 Windows Job Object 句柄，回收其中全部存活后代进程。"""
+    if sys.platform != "win32" or not job_handle:
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel32.TerminateJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        handle = wintypes.HANDLE(job_handle)
+        kernel32.TerminateJobObject(handle, 1)
+        kernel32.CloseHandle(handle)
+    except Exception:
+        pass
+
+
+def terminate_process_tree(
+    proc: subprocess.Popen[Any],
+    timeout: float = 5.0,
+    *,
+    job_handle: int | None = None,
+) -> None:
+    """先终止整个子进程树再关闭标准输入管道，避免写线程持锁时关闭 stdin 导致死锁或 Windows 后代残留。"""
+    try:
+        if sys.platform == "win32":
+            # 若已绑定 Windows Job Object，关闭句柄可立即清理整棵进程树（即使父进程已提前退出）
+            if job_handle:
+                close_process_job(job_handle)
+
+            # 兜底或未绑定 Job 时，在进程仍存活期间通过 taskkill /T /F 强杀进程树
+            if proc.poll() is None and proc.pid:
+                taskkill = resolve_system_exe("taskkill")
+                if taskkill:
+                    try:
+                        subprocess.run(
+                            [taskkill, "/PID", str(proc.pid), "/T", "/F"],
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True,
+                            timeout=5,
+                            check=False,
+                            **popen_kwargs(),
+                        )
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+
+            if proc.poll() is None:
                 try:
-                    subprocess.run(
-                        [taskkill, "/PID", str(proc.pid), "/T", "/F"],
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        timeout=5,
-                        check=False,
-                        **popen_kwargs(),
-                    )
+                    proc.terminate()
+                    proc.wait(timeout=timeout)
                 except (OSError, subprocess.SubprocessError):
                     pass
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=2)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            return
 
-        if proc.poll() is None:
+        # POSIX 平台：先向主进程发送 SIGTERM 并等待退出，随后始终通过 killpg 清理同进程组内可能残留的子进程
+        already_exited = proc.poll() is not None
+        if not already_exited:
             try:
                 proc.terminate()
                 proc.wait(timeout=timeout)
             except (OSError, subprocess.SubprocessError):
                 pass
-        if proc.poll() is None:
+
+        killpg = getattr(os, "killpg", None)
+        sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+        if killpg is not None and proc.pid:
             try:
-                proc.kill()
+                killpg(proc.pid, sigkill)
             except OSError:
                 pass
+
+        if already_exited:
+            return
+
+        # 最终兜底：若进程组强杀后主进程仍未退出，则直接 kill 并回收句柄
         try:
+            if proc.poll() is None:
+                proc.kill()
             proc.wait(timeout=2)
         except (OSError, subprocess.SubprocessError):
             pass
-        return
-
-    # POSIX 平台：先向主进程发送 SIGTERM 并等待退出，随后始终通过 killpg 清理同进程组内可能残留的子进程
-    already_exited = proc.poll() is not None
-    if not already_exited:
-        try:
-            proc.terminate()
-            proc.wait(timeout=timeout)
-        except (OSError, subprocess.SubprocessError):
-            pass
-
-    killpg = getattr(os, "killpg", None)
-    sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
-    if killpg is not None and proc.pid:
-        try:
-            killpg(proc.pid, sigkill)
-        except OSError:
-            pass
-
-    if already_exited:
-        return
-
-    # 最终兜底：若进程组强杀后主进程仍未退出，则直接 kill 并回收句柄
-    try:
-        if proc.poll() is None:
-            proc.kill()
-        proc.wait(timeout=2)
-    except (OSError, subprocess.SubprocessError):
-        pass
+    finally:
+        # 统一在进程树终止后以有界等待关闭 stdin，避免后代进程持有读端导致管道锁死锁
+        _close_stdin_bounded(proc)
 
 
 def atomic_write_text(
@@ -270,7 +404,7 @@ def file_lock(lock_path: Path, timeout: float = 5.0) -> Generator[None, None, No
         if sys.platform == "win32":
             import msvcrt
 
-            deadline = time.monotonic() + max(0.1, timeout)
+            deadline = time.monotonic() + max(0.0, float(timeout))
             locked = False
             try:
                 while True:
@@ -280,10 +414,11 @@ def file_lock(lock_path: Path, timeout: float = 5.0) -> Generator[None, None, No
                         msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
                         locked = True
                         break
-                    except OSError:
-                        if time.monotonic() >= deadline:
-                            raise
-                        time.sleep(0.02)
+                    except OSError as exc:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError(f"Timed out acquiring file lock: {lock_path}") from exc
+                        time.sleep(min(0.02, remaining))
                 yield
             finally:
                 if locked:
@@ -295,14 +430,28 @@ def file_lock(lock_path: Path, timeout: float = 5.0) -> Generator[None, None, No
         else:
             import fcntl
 
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            deadline = time.monotonic() + max(0.0, float(timeout))
+            locked = False
             try:
+                while True:
+                    try:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        locked = True
+                        break
+                    except OSError as exc:
+                        if exc.errno not in {errno.EACCES, errno.EAGAIN, getattr(errno, "EWOULDBLOCK", errno.EAGAIN)}:
+                            raise
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError(f"Timed out acquiring file lock: {lock_path}") from exc
+                        time.sleep(min(0.02, remaining))
                 yield
             finally:
-                try:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-                except OSError:
-                    pass
+                if locked:
+                    try:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
 
 
 def _ui_bundle_location(name: str) -> tuple[str, Path | Traversable]:
@@ -317,37 +466,59 @@ def _ui_bundle_location(name: str) -> tuple[str, Path | Traversable]:
     return f"package://codex_mcp/ui_dist/{filename}", traversable
 
 
-def read_ui_bundle(name: str) -> str:
-    """读取打包的 MCP App HTML 资源内容（支持通过 `CODEX_MCP_UI_DIR` 覆盖）。"""
+def _inspect_single_ui_bundle(name: str) -> tuple[UIBundleInfo, str | None]:
+    """统一读取并校验单个 UI 资源包为非空且有效 UTF-8 文本，供读取与自检共用。"""
     display_path, target = _ui_bundle_location(name)
+    exists = False
+    size = 0
+    valid = False
+    text: str | None = None
+    error: str | None = None
     try:
-        if not target.is_file():
-            raise FileNotFoundError(
-                f"UI bundle not found at {display_path}. Rebuild UI bundles with `npm run build` in `ui/`."
+        if target.is_file():
+            exists = True
+            raw = target.read_bytes()
+            size = len(raw)
+            if not raw:
+                error = f"UI bundle '{name}' is empty at {display_path}."
+            else:
+                decoded = raw.decode("utf-8")
+                if not decoded.strip():
+                    error = f"UI bundle '{name}' contains only whitespace at {display_path}."
+                else:
+                    text = decoded
+                    valid = True
+        else:
+            error = (
+                f"UI bundle '{name}' not found at {display_path}. Rebuild UI bundles with `npm run build` in `ui/`."
             )
-        return target.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        error = f"UI bundle '{name}' contains invalid UTF-8 at {display_path}: {exc}"
     except OSError as exc:
-        raise FileNotFoundError(f"UI bundle could not be read at {display_path}: {exc}") from exc
+        error = f"UI bundle '{name}' could not be read at {display_path}: {exc}"
+
+    info: UIBundleInfo = {
+        "path": display_path,
+        "exists": exists,
+        "size_bytes": size,
+        "valid": valid,
+    }
+    if error is not None:
+        info["error"] = error
+    return info, text
+
+
+def read_ui_bundle(name: str) -> str:
+    """读取并校验打包的 MCP App HTML 资源内容（支持通过 `CODEX_MCP_UI_DIR` 覆盖）。"""
+    info, text = _inspect_single_ui_bundle(name)
+    if text is not None:
+        return text
+    message = info.get("error") or f"UI bundle '{name}' is invalid at {info['path']}."
+    if not info["exists"]:
+        raise FileNotFoundError(message)
+    raise ValueError(message)
 
 
 def inspect_ui_bundles() -> dict[str, UIBundleInfo]:
-    """检查内置的 sidebar 与 dashboard UI 静态资源状态，供 `--doctor` 诊断使用。"""
-    report: dict[str, UIBundleInfo] = {}
-    for name in ("sidebar", "dashboard"):
-        display_path, target = _ui_bundle_location(name)
-        exists = False
-        size = 0
-        try:
-            if isinstance(target, Path):
-                info = target.stat()
-                exists = stat.S_ISREG(info.st_mode)
-                if exists:
-                    size = info.st_size
-            elif target.is_file():
-                data = target.read_bytes()
-                exists = True
-                size = len(data)
-        except OSError:
-            pass
-        report[name] = {"path": display_path, "exists": exists, "size_bytes": size}
-    return report
+    """检查内置的 sidebar 与 dashboard UI 静态资源状态（非空且 UTF-8 可解码），供 `--doctor` 使用。"""
+    return {name: _inspect_single_ui_bundle(name)[0] for name in ("sidebar", "dashboard")}
