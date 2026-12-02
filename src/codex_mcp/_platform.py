@@ -25,14 +25,22 @@ class UIBundleInfo(TypedDict):
     size_bytes: int
 
 
-def popen_kwargs() -> dict[str, Any]:
+class PopenPlatformKwargs(TypedDict, total=False):
+    """跨平台 `subprocess.Popen` / `subprocess.run` 附加关键字参数。"""
+
+    creationflags: int
+    start_new_session: bool
+
+
+def popen_kwargs() -> PopenPlatformKwargs:
     """返回适配当前操作系统的 `subprocess.Popen` 附加参数。
 
     - Windows 下使用 `CREATE_NO_WINDOW`，避免弹出多余的控制台窗口；
     - POSIX 平台下使用 `start_new_session=True`，让子进程独立成进程组，便于后续整组终止。
     """
     if sys.platform == "win32":
-        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
+        creationflags: int = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        return {"creationflags": creationflags}
     return {"start_new_session": True}
 
 
