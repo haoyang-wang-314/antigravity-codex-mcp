@@ -186,4 +186,6 @@ cd ui && npm install && npm run build
 
 - **上游原作者**：[@poliucode](https://github.com/poliucode)
 - **Fork 维护者 / 贡献者**：[@haoyang-wang-314](https://github.com/haoyang-wang-314)
-- **AI 协作贡献者**：**Google Antigravity**（辅助跨平台插件现代化改造、安全加固、UI 卡片溢出修复、端到端测试验收与文档维护）
+- **AI 协作贡献者**：
+  - **Google Antigravity**（辅助跨平台插件现代化改造、安全加固、UI 卡片溢出修复、端到端测试验收与文档维护）
+  - **OpenAI Codex**（辅助代码实现、测试编写、代码审查与多 Agent 协作验证）
