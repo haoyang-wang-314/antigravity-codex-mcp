@@ -7,7 +7,7 @@ description: >-
   sequential execution, and model visibility.
 ---
 
-# codex-orchestration: Antigravity 编排本地 Codex 执行规范 (v3.0.0)
+# codex-orchestration: Antigravity 编排本地 Codex 执行规范 (v1.1.0)
 
 本规范用于指导 Antigravity 的 Planner 与 Executor 安全、可控地把研发子任务委派给本机官方 OpenAI Codex（支持 Windows、macOS、Linux），并保证**工作区边界安全**、**只读/写入线程隔离**、**同工作区串行写入**与**模型透明可见**。
 
@@ -22,7 +22,7 @@ description: >-
   - 插件/源码目录：`PYTHONPATH=src uv run --no-project --python >=3.11 -m codex_mcp --doctor`
   - 已通过 `uv tool install` 安装：`codex-mcp --doctor`
 
-## 2. 安全边界与线程隔离（v3.0.0 硬性约束）
+## 2. 安全边界与线程隔离（硬性约束）
 
 1. **工作区边界与 `CODEX_ALLOWED_ROOTS`**：
    - `codex_run_task` 与 `codex_start_task` 的 `cwd` **必须限定在当前活跃项目工作区内**；若配置了 `CODEX_ALLOWED_ROOTS`（路径分隔符分隔的白名单），服务端会直接拒绝白名单之外的 `cwd`。

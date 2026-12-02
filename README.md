@@ -1,4 +1,4 @@
-# Antigravity Codex MCP (`codex-mcp` v3.0.0)
+# Antigravity Codex MCP (`codex-mcp` v1.1.0)
 
 面向 **Google Antigravity** 的零运行时依赖本地 OpenAI Codex MCP 插件与 **Frosted Graphite** 实时监控面板（支持 Windows / macOS / Linux）。
 
@@ -151,12 +151,19 @@ codex-mcp --doctor
   ```
 - **Antigravity 全局规则**（`~/.gemini/GEMINI.md`）：约定直接运行 `pytest` / `ruff` 时路由到 `.agents-runtime/antigravity/`（例如 `pytest -o cache_dir=.agents-runtime/antigravity/pytest`、`ruff check --cache-dir .agents-runtime/antigravity/ruff`）。
 
-## v3.0.0 安全加固摘要
+## 安全加固摘要
 
 - **默认不自动放行写操作**：插件 `mcp_config.json` 严格遵循 Antigravity Schema，不对 `codex_run_task`、`codex_start_task`、`codex_clear_telemetry` 预设自动批准；写任务工具均标记 `destructiveHint: true`。
 - **只读 / 写入线程严格隔离**：`thread/resume` 校验 `sandbox` 与规范化 `cwd` 一致性，`codex_ask` 无法复用 `workspace-write` 线程。
 - **工作区边界与子进程环境裁剪**：支持 `CODEX_ALLOWED_ROOTS` 限制工作目录范围；拉起 `codex app-server` 时默认剥离 `OPENAI_API_KEY`、`CODEX_API_KEY`、常见宿主机凭据环境变量（`AWS_*`、`GITHUB_TOKEN`、`GH_TOKEN`、`*_SECRET`、`*_TOKEN` 等）以及 MCP 自身包装变量（`UV_RUN_RECURSION_DEPTH`、`VIRTUAL_ENV` 与插件自身 `PYTHONPATH`），同时完整保留 `UV_CACHE_DIR`/`TEMP`/`TMP`。
 - **本地存储与 UI 加固**：遥测日志对常见凭据片段脱敏，采用跨平台文件锁与原子写入（POSIX `0600`）；UI 单文件产物内置严格 CSP，并拦截 UNC 路径与相对路径越界跳转。
+
+## 更新日志
+
+- **v1.1.0（2026-12-02）**：修复 **Codex Status** 与 **Codex Monitor** 面板在窄视口及超长文本/模型名下，文字与 `.dot-progress` 进度条整体冲出卡片右边界的问题，补齐省略截断与 `title` 悬浮提示并重新打包内置 UI。
+- **v1.0.0（2026-12-02）**：首个跨平台 Antigravity 原生插件基线版本，包含零依赖官方 `codex app-server --stdio` 桥接、双 Frosted Graphite MCP App 监控面板、线程与工作区安全隔离、`.agents-runtime/` 缓存审计忽略以及 Pyright 严格类型标注。
+
+完整变更记录请参阅 [CHANGELOG.md](./CHANGELOG.md)。
 
 ## 开发测试与 UI 构建
 

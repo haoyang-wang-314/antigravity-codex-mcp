@@ -261,7 +261,7 @@ const activeClocks = new Map<string, number>();
 let orbInstance: ParticleOrb | null = null;
 let activeOrbPhase: OrbState = "idle";
 
-const app = new App({ name: "Codex Monitor", version: "3.0.0" }, {});
+const app = new App({ name: "Codex Monitor", version: "1.1.0" }, {});
 const style = document.createElement("style");
 style.textContent = DASHBOARD_CSS;
 document.head.append(style);
@@ -631,7 +631,7 @@ function renderHealthCard(compact: boolean): string {
   if (!compact && h) {
     rows.push(
       [t("healthBinary"), h.codex_exe || "—", true],
-      [t("healthPython"), `Python ${h.python_version || "—"} · v${h.server_version || "3.0.0"}`, true],
+      [t("healthPython"), `Python ${h.python_version || "—"} · v${h.server_version || "1.1.0"}`, true],
     );
     if (h.ui_bundles) {
       const bSummary = Object.entries(h.ui_bundles)

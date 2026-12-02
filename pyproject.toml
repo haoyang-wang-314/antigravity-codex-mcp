@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "antigravity-codex-mcp"
-version = "3.0.0"
+version = "1.1.0"
 description = "Zero-dependency local OpenAI Codex MCP server & live Frosted Graphite MCP App monitor for Google Antigravity Orchestrator."
 readme = "README.md"
 license = { text = "MIT" }

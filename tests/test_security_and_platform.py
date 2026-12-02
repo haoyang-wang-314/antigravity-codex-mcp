@@ -1,4 +1,4 @@
-"""Security hardening and cross-platform unit tests for codex_mcp v3.0.0."""
+"""Security hardening and cross-platform unit tests for codex_mcp v1.1.0."""
 
 from __future__ import annotations
 
