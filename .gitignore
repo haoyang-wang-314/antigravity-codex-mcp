@@ -2,7 +2,7 @@
 ui/node_modules/
 
 # Per-agent isolated runtime caches
-.agents-runtime/
+.*_runtime/
 
 # Python caches, build artifacts & virtualenvs
 __pycache__/

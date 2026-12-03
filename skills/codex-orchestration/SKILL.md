@@ -7,7 +7,7 @@ description: >-
   sequential execution, and model visibility.
 ---
 
-# codex-orchestration: Antigravity 编排本地 Codex 执行规范 (v1.1.0)
+# codex-orchestration: Antigravity 编排本地 Codex 执行规范 (v1.1.1)
 
 本规范用于指导 Antigravity 的 Planner 与 Executor 安全、可控地把研发子任务委派给本机官方 OpenAI Codex（支持 Windows、macOS、Linux），并保证**工作区边界安全**、**只读/写入线程隔离**、**同工作区串行写入**与**模型透明可见**。
 
@@ -50,7 +50,7 @@ description: >-
 Codex 可直接读取 `cwd` 下的代码文件，`prompt` 应简洁结构化：
 - **目标**：要实现或修复什么行为。
 - **范围**：重点涉及的**项目源码与配置文件**路径，明确禁止修改的业务文件区域。
-- **缓存与临时目录约束（重要）**：避免写成“禁止改动目录之外的任何文件”这类字面表述，以免 Codex 自行将 `UV_CACHE_DIR`、`TEMP`/`TMP` 重定向到项目内的 `.uv-cache`、`.tmp`；应明确要求 Codex **直接使用系统或 Codex 沙箱已授权的全局缓存与临时目录**，项目级工具缓存（`pytest`/`ruff`）统一隔离在 `.agents-runtime/<agent>/` 下（Codex 使用 `.agents-runtime/codex/`，Antigravity 使用 `.agents-runtime/antigravity/`），不要在项目根目录创建 `.uv-cache`、`.tmp` 等临时文件夹，也不要在测试中把临时目录硬编码在项目根目录下。
+- **缓存与临时目录约束（重要）**：避免写成“禁止改动目录之外的任何文件”这类字面表述，以免 Codex 自行将 `UV_CACHE_DIR`、`TEMP`/`TMP` 重定向到项目内的 `.uv-cache`、`.tmp`；应明确要求 Codex **直接使用系统或 Codex 沙箱已授权的全局缓存与临时目录**，项目级工具缓存（`pytest`/`ruff`）按各自独立目录 `.<agent>_runtime/` 隔离（Codex 使用 `.codex_runtime/`，Antigravity 使用 `.agy_runtime/`），不要在项目根目录创建 `.uv-cache`、`.tmp` 等临时文件夹，也不要在测试中把临时目录硬编码在项目根目录下。
 - **约束**：遵循项目代码规范、保持现有公共接口兼容。
 - **验收**：需要满足的边界条件，以及交付前需自测的命令。
 

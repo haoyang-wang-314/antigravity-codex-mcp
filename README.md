@@ -1,4 +1,4 @@
-# Antigravity Codex MCP (`codex-mcp` v1.1.0)
+# Antigravity Codex MCP (`codex-mcp` v1.1.1)
 
 面向 **Google Antigravity** 的零运行时依赖本地 OpenAI Codex MCP 插件与 **Frosted Graphite** 实时监控面板（支持 Windows / macOS / Linux）。
 
@@ -126,30 +126,29 @@ codex-mcp --doctor
 | `CODEX_MCP_UI_DIR` | 包内 `ui_dist/` | 开发调试时覆盖内置 UI HTML 产物目录 |
 | `CODEX_DEFAULT_TIMEOUT_SEC` | `ask=600` / `run=900` / `start=1800` | 覆盖默认空闲超时秒数（收到进度事件时会自动续期） |
 
-## 多 Agent 运行时缓存隔离（`.agents-runtime/`）
+## 多 Agent 运行时缓存隔离（`.*_runtime/`）
 
-当 **Codex**（尤其是 Windows `elevated` 沙箱）与 **Antigravity** 在同一项目工作区交替运行 `pytest` / `ruff` 时，共用默认的 `.pytest_cache` / `.ruff_cache` 可能触发 Windows 跨沙箱 ACL 权限冲突（`[WinError 5]`）。推荐按 Agent 名称在工作区内隔离工具缓存：
+当 **Codex**（尤其是 Windows `elevated` 沙箱）与 **Antigravity** 在同一项目工作区交替运行 `pytest` / `ruff` 时，共用默认的 `.pytest_cache` / `.ruff_cache` 或共用父级运行时目录都可能触发 Windows 跨沙箱 ACL 权限冲突（`[WinError 5]`）。推荐各 Agent 在工作区根目录下使用各自独立的 `.<agent>_runtime/` 目录隔离工具缓存：
 
 ```text
 <project>/
-└── .agents-runtime/
-    ├── codex/        # pytest / ruff 缓存（仅 Codex 读写）
-    └── antigravity/  # pytest / ruff 缓存（仅 Antigravity 读写）
+├── .codex_runtime/   # pytest / ruff 缓存（仅 Codex 读写）
+└── .agy_runtime/     # pytest / ruff 缓存（仅 Antigravity 读写）
 ```
 
-- **服务端内置兜底**：`src/codex_mcp/git_audit.py` 默认忽略任意层级的 `.agents-runtime/` 目录，不会将其计入 `changed_files` 或 `diff_stat`。
+- **服务端内置兜底**：`src/codex_mcp/git_audit.py` 默认忽略任意层级的 `.<agent>_runtime/`（匹配 `.*_runtime/`）目录，不会将其计入 `changed_files` 或 `diff_stat`。
 - **全局 Git 忽略**（一次配置，对所有仓库生效，避免污染 `git status`）：
-  在 `~/.gitignore_global` 写入 `.agents-runtime/`，并执行：
+  在 `~/.gitignore_global` 写入 `.*_runtime/`，并执行：
   ```powershell
   git config --global core.excludesFile ~/.gitignore_global
   ```
-- **Codex 全局配置**（`~/.codex/config.toml`）：保持 `UV_CACHE_DIR` / `TEMP` / `TMP` 指向全局授权目录，将项目级测试与 lint 缓存隔离到 `.agents-runtime/codex/`：
+- **Codex 全局配置**（`~/.codex/config.toml`）：保持 `UV_CACHE_DIR` / `TEMP` / `TMP` 指向全局授权目录，将项目级测试与 lint 缓存隔离到 `.codex_runtime/`：
   ```toml
   [shell_environment_policy.set]
-  RUFF_CACHE_DIR = '.agents-runtime/codex/ruff'
-  PYTEST_ADDOPTS = '-o cache_dir=.agents-runtime/codex/pytest'
+  RUFF_CACHE_DIR = '.codex_runtime/ruff'
+  PYTEST_ADDOPTS = '-o cache_dir=.codex_runtime/pytest'
   ```
-- **Antigravity 全局规则**（`~/.gemini/GEMINI.md`）：约定直接运行 `pytest` / `ruff` 时路由到 `.agents-runtime/antigravity/`（例如 `pytest -o cache_dir=.agents-runtime/antigravity/pytest`、`ruff check --cache-dir .agents-runtime/antigravity/ruff`）。
+- **Antigravity 全局规则**（`~/.gemini/GEMINI.md`）：约定直接运行 `pytest` / `ruff` 时路由到 `.agy_runtime/`（例如 `pytest -o cache_dir=.agy_runtime/pytest`、`ruff check --cache-dir .agy_runtime/ruff`）。
 
 ## 安全加固摘要
 
@@ -160,6 +159,7 @@ codex-mcp --doctor
 
 ## 更新日志
 
+- **v1.1.1（2026-12-03）**：取消共用 `.agents-runtime/`，改用各 Agent 独立隐藏目录 `.*_runtime/`（如 `.codex_runtime/`、`.agy_runtime/`）并升级 `git_audit.py` 正则过滤；整合 Windows stdio/进程树死锁修复、工作区并发写入锁、严格 `PopenKwargs` 类型约束与 UI 内联确认/整数计时优化。
 - **v1.1.0（2026-12-02）**：修复 **Codex Status** 与 **Codex Monitor** 面板在窄视口及超长文本/模型名下，文字与 `.dot-progress` 进度条整体冲出卡片右边界的问题，补齐省略截断与 `title` 悬浮提示并重新打包内置 UI。
 - **v1.0.0（2026-12-02）**：首个跨平台 Antigravity 原生插件基线版本，包含零依赖官方 `codex app-server --stdio` 桥接、双 Frosted Graphite MCP App 监控面板、线程与工作区安全隔离、`.agents-runtime/` 缓存审计忽略以及 Pyright 严格类型标注。
 

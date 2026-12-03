@@ -2,6 +2,15 @@
 
 本项目所有重要变更均记录于此文件。
 
+## [1.1.1] - 2026-12-03
+
+### 变更
+- **多 Agent 独立运行时缓存隔离（`.*_runtime/`）**：取消共用父目录 `.agents-runtime/`，改用各 Agent 独立的顶层隐藏目录（如 `.codex_runtime/`、`.agy_runtime/`），彻底规避 Windows 跨沙箱共用父目录可能触发的 ACL 权限冲突。`src/codex_mcp/git_audit.py` 改为正则匹配 `^\.[A-Za-z0-9][A-Za-z0-9_-]*_runtime$`（不会误伤普通非点目录或空名 `._runtime/`），同步更新 `.gitignore`、插件规则、Skill 与说明文档。
+
+### 修复与加固
+- **Windows 子进程与并发死锁修复**：为 `git_audit` 与 `discovery` 子进程显式传入 `stdin=DEVNULL` 避免 Windows stdio 互锁；完善完整进程树终止、避免 `stdout.close()` 阻塞，优化 `stdin` EOF 时的客户端与线程池关闭顺序，补齐按工作目录维度的 `workspace-write` 串行锁与严格类型约束（`PopenKwargs` TypedDict）。
+- **UI 交互加固与计时格式优化**：用内联两步确认替代受沙箱拦截的 `window.confirm`，在单任务 Overview Hero 卡片补充直接取消任务操作，校验工具调用 `isError` 并回传刷新错误，修复 400px 窄屏图表提示溢出，并将所有耗时与计时统一格式化为整数。
+
 ## [1.1.0] - 2026-12-02
 
 ### 修复

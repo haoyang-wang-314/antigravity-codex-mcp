@@ -278,7 +278,7 @@ let orbInstance: ParticleOrb | null = null;
 let activeOrbPhase: OrbState = "idle";
 
 // 初始化 MCP App SDK 实例并注入仪表盘样式表
-const app = new App({ name: "Codex Monitor", version: "1.1.0" }, {});
+const app = new App({ name: "Codex Monitor", version: "1.1.1" }, {});
 const style = document.createElement("style");
 style.textContent = DASHBOARD_CSS;
 document.head.append(style);
@@ -657,7 +657,7 @@ function renderHealthCard(compact: boolean): string {
   if (!compact && h) {
     rows.push(
       [t("healthBinary"), h.codex_exe || "—", true],
-      [t("healthPython"), `Python ${h.python_version || "—"} · v${h.server_version || "1.1.0"}`, true],
+      [t("healthPython"), `Python ${h.python_version || "—"} · v${h.server_version || "1.1.1"}`, true],
     );
     if (h.ui_bundles) {
       const bSummary = Object.entries(h.ui_bundles)

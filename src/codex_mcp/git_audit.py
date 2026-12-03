@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import stat
 import subprocess
 from pathlib import Path
@@ -12,8 +13,8 @@ from codex_mcp._platform import popen_kwargs, resolve_system_exe
 
 # 超过 2 MiB 的文件仅记录 mtime 与大小，跳过 SHA-1 内容摘要以控制审计开销
 _MAX_HASH_BYTES: int = 2 * 1024 * 1024
-# 永远不应出现在任务变更列表中的代理隔离缓存目录
-_IGNORED_RUNTIME_DIRS: frozenset[str] = frozenset({".agents-runtime"})
+# 永远不应出现在任务变更列表中的各 Agent 独立隔离缓存目录（如 .codex_runtime/、.agy_runtime/）
+_IGNORED_RUNTIME_DIR_RE: re.Pattern[str] = re.compile(r"^\.[A-Za-z0-9][A-Za-z0-9_-]*_runtime$")
 
 # 文件指纹三元组：(修改时间纳秒, 文件字节数, 可选的 SHA-1 十六进制摘要)
 _FileFingerprint = tuple[int, int, str | None]
@@ -37,9 +38,9 @@ class GitDeltaResult(TypedDict):
 
 
 def _is_ignored_runtime_path(path: str) -> bool:
-    """判断路径是否位于代理运行时缓存目录下；命中时应从差异报告中忽略。"""
+    """判断路径是否位于各 Agent 独立运行时缓存目录（`.*_runtime/`）下；命中时应从差异报告中忽略。"""
     normalized = path.replace("\\", "/")
-    return any(part in _IGNORED_RUNTIME_DIRS for part in normalized.split("/"))
+    return any(_IGNORED_RUNTIME_DIR_RE.fullmatch(part) is not None for part in normalized.split("/"))
 
 
 def _run_git(

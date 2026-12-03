@@ -1,4 +1,4 @@
-"""codex_mcp v1.1.0 安全加固、跨平台兼容与并发稳定性回归测试。"""
+"""codex_mcp v1.1.1 安全加固、跨平台兼容与并发稳定性回归测试。"""
 
 from __future__ import annotations
 
@@ -291,8 +291,8 @@ class TestGitAuditPathChunking(unittest.TestCase):
         for c in diff_calls:
             self.assertLess(sum(len(arg) for arg in c), 10000)
 
-    def test_git_audit_ignores_agents_runtime_directory_by_default(self) -> None:
-        """验证 .agents-runtime 运行时缓存目录被 Git 变更审计自动过滤。"""
+    def test_git_audit_ignores_per_agent_runtime_directories_by_default(self) -> None:
+        """验证各 Agent 独立运行时缓存目录（.*_runtime/）被 Git 变更审计自动过滤，且不误伤普通目录。"""
 
         def fake_run_git(
             cwd: str,
@@ -305,28 +305,45 @@ class TestGitAuditPathChunking(unittest.TestCase):
                 return subprocess.CompletedProcess(args, 0, stdout=f"{cwd}\n", stderr="")
             if args[0] == "status":
                 entries = (
-                    "?? .agents-runtime/codex/pytest/v/cache/nodeids\0"
-                    "?? .agents-runtime/antigravity/ruff/cache\0"
-                    "?? packages/sub/.agents-runtime/codex/ruff/file\0"
+                    "?? .codex_runtime/pytest/v/cache/nodeids\0"
+                    "?? .agy_runtime/ruff/cache\0"
+                    "?? .claude-code_runtime/pytest/cache\0"
+                    "?? packages/sub/.codex_runtime/ruff/file\0"
+                    "?? src/app_runtime/module.py\0"
+                    "?? ._runtime/file\0"
                     " M src/app.py\0"
                 )
                 return subprocess.CompletedProcess(args, 0, stdout=entries, stderr="")
             return subprocess.CompletedProcess(args, 0, stdout=" src/app.py | 1 +\n", stderr="")
 
         with tempfile.TemporaryDirectory() as tmp:
-            app_file = Path(tmp) / "src" / "app.py"
-            app_file.parent.mkdir(parents=True)
-            app_file.write_text("x = 1\n", encoding="utf-8")
+            for rel in ("src/app.py", "src/app_runtime/module.py", "._runtime/file"):
+                file_path = Path(tmp) / rel
+                file_path.parent.mkdir(parents=True, exist_ok=True)
+                file_path.write_text("x = 1\n", encoding="utf-8")
             with mock.patch.object(git_audit_mod, "_run_git", side_effect=fake_run_git):
                 status_map = git_audit_mod.get_git_status_map(tmp)
-                self.assertEqual(set(status_map or {}), {"src/app.py"})
+                self.assertEqual(
+                    set(status_map or {}),
+                    {"src/app.py", "src/app_runtime/module.py", "._runtime/file"},
+                )
                 delta = git_audit_mod.compute_git_delta(
                     tmp,
-                    {".agents-runtime/codex/old": ("??", (1, 1, "abc"))},
+                    {
+                        ".codex_runtime/old": ("??", (1, 1, "abc")),
+                        ".agy_runtime/old": ("??", (1, 1, "def")),
+                    },
                 )
 
         self.assertTrue(delta["is_git_repo"])
-        self.assertEqual(delta["changed_files"], [{"path": "src/app.py", "status": "M"}])
+        self.assertEqual(
+            delta["changed_files"],
+            [
+                {"path": "._runtime/file", "status": "??"},
+                {"path": "src/app.py", "status": "M"},
+                {"path": "src/app_runtime/module.py", "status": "??"},
+            ],
+        )
 
 
 class TestTelemetryRedactionAndDataDir(unittest.TestCase):
